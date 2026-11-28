@@ -609,7 +609,31 @@ class KimiMoE(nn.Module):
                 prefix=f"{prefix}.experts",
             )
         else:
+            # Opt-in (K31_EPLB_FI=1): register the stock MoE runner (e.g. the
+            # FlashInfer MoE-EP backends) with EPLB too; without it `--enable-eplb`
+            # leaves these layers unregistered and the rebalancer silently off.
+            parallel_config = vllm_config.parallel_config
+            self.eplb_fi = (
+                parallel_config.enable_eplb
+                and os.environ.get("K31_EPLB_FI") == "1"
+            )
+            n_redundant = (
+                parallel_config.eplb_config.num_redundant_experts or 0
+                if self.eplb_fi
+                else 0
+            )
+            if self.eplb_fi:
+                self.n_routed_experts = num_experts
+                self.n_logical_experts = num_experts
+                self.n_shared_experts = self.num_shared_experts or 0
+                self.n_redundant_experts = n_redundant
+                self.n_physical_experts = num_experts + n_redundant
+                self.n_local_physical_experts = (
+                    self.n_physical_experts // get_ep_group().world_size
+                )
             self.experts = FusedMoEFactory(
+                enable_eplb=self.eplb_fi,
+                num_redundant_experts=n_redundant,
                 shared_experts=self.shared_experts,
                 num_experts=num_experts,
                 top_k=num_experts_per_token,
@@ -1578,12 +1602,22 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         elif self.config.is_moe:
             # Params for weights, fp8 weight scales, fp8 activation scales
             # (param_name, weight_name, expert_id, shard_id)
+            # With K31_EPLB_FI=1, physical replicas load their logical expert's
+            # weights.
+            fi_moe = next(
+                (m for m in self.modules()
+                 if isinstance(m, KimiMoE) and getattr(m, "eplb_fi", False)),
+                None,
+            )
             expert_params_mapping = fused_moe_make_expert_params_mapping(
                 self,
                 ckpt_gate_proj_name="w1",
                 ckpt_down_proj_name="w2",
                 ckpt_up_proj_name="w3",
                 num_experts=self.config.num_experts,
+                num_redundant_experts=(
+                    fi_moe.n_redundant_experts if fi_moe is not None else 0
+                ),
             )
         else:
             expert_params_mapping = []
@@ -1754,7 +1788,9 @@ class KimiLinearForCausalLM(
         if vllm_config.parallel_config.enable_eplb:
             for layer in self.model.layers:
                 mlp = getattr(layer, "mlp", None)
-                if isinstance(mlp, KimiMoE) and mlp.use_mega_moe:
+                if isinstance(mlp, KimiMoE) and (
+                    mlp.use_mega_moe or getattr(mlp, "eplb_fi", False)
+                ):
                     example = mlp
                     self.moe_mlp_layers.append(mlp)
                     self.moe_layers.append(mlp.experts)
