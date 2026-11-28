@@ -178,14 +178,30 @@ _TPMOE_CHECK = int(os.environ.get("VLLM_K31_HYB_TPMOE_CHECK", "0") or 0)
 _TPMOE_SIDE = os.environ.get("VLLM_K31_HYB_TPMOE_SIDE", "0") == "1"
 _TPMOE_SK = os.environ.get("VLLM_K31_HYB_TPMOE_SK", "0") == "1"
 _SIDE = []
+# Opt-in: K31_HYB_SIDE_PRIO=<p> gives the shared-expert side stream priority p
+# (negative = higher), so its work takes freed SMs before MegaMoE does.
+_SIDE_PRIO = os.environ.get("K31_HYB_SIDE_PRIO")
+_PRE = []
 
 
 def _side_stream():
     import torch
 
     if not _SIDE:
-        _SIDE.append(torch.cuda.Stream())
+        _SIDE.append(torch.cuda.Stream(priority=int(_SIDE_PRIO)) if _SIDE_PRIO is not None
+                     else torch.cuda.Stream())
     return _SIDE[0]
+
+
+def _pre_stream():
+    """Pre-dispatch (M1): one stream for the early MegaMoE dispatch
+    of every hybrid MoE layer, at the device's highest priority (its one CTA should take the
+    first SM freed by the GEMMs it overlaps)."""
+    import torch
+
+    if not _PRE:
+        _PRE.append(torch.cuda.Stream(priority=-100))
+    return _PRE[0]
 
 
 def _unswizzle_mxfp8_scale(flat, n, kc):
@@ -308,6 +324,16 @@ class TpSharedMoe:
                 ).prepare()
                 self.sk_down = PreparedProjection(down, latent).prepare()
                 self.ptrs = (gate.data_ptr(), down.data_ptr())
+        # Pre-dispatch (opt-in K31_M1=1, NVFP4 MegaMoE built with pre-dispatch): routing staging and
+        # the MegaMoE dispatch head on a third stream right after the shard's top-k (as
+        # DepMoeMx does), overlapping the latent down projection. Same math: only the slot a
+        # token takes inside its expert's list changes (as any order of the kernel's atomics).
+        enabled = getattr(moe.experts, "k31_m1_enabled", None)
+        self.m1 = bool(self.sk_down is not None and enabled is not None and enabled())
+        if self.m1:
+            import torch
+
+            self.pre_events = [torch.cuda.Event() for _ in range(2)]
 
     def run(self, x):
         import torch
@@ -379,6 +405,17 @@ class TpSharedMoe:
             scoring_func=moe.moe_router_activation_func,
             routed_scaling_factor=moe.routed_scaling_factor,
         )
+        if self.m1:
+            ev_t, ev_p = self.pre_events
+            ev_t.record(torch.cuda.current_stream())
+            pre = _pre_stream()
+            with torch.cuda.stream(pre):
+                pre.wait_event(ev_t)
+                weights.record_stream(pre)
+                ids.record_stream(pre)
+                moe.experts.k31_predispatch(weights, ids)
+                ev_p.record(pre)
+            moe.experts._k31_pre_event = ev_p
         routed = torch.empty(s, moe.routed_expert_down_proj.weight.shape[0], device=xs.device, dtype=xs.dtype)
         self.sk_down.run(xs, routed)
         return routed, weights, ids
@@ -486,7 +523,9 @@ class HybridStep:
                     shards = {-(-m // runtime.tp) for m in runtime.wide}
                     self.tpmoe[layer.layer_idx] = TpSharedMoe(mlp, runtime.tp, rank, shards)
             print(f"K31_HYB_TPMOE on: {len(self.tpmoe)} MoE layers, tp {runtime.tp} "
-                  f"rank {rank}, mxfp8 shared {sum(t.mx for t in self.tpmoe.values())}",
+                  f"rank {rank}, mxfp8 shared {sum(t.mx for t in self.tpmoe.values())}, "
+                  f"sk {sum(t.sk_down is not None for t in self.tpmoe.values())}, "
+                  f"m1 {sum(t.m1 for t in self.tpmoe.values())}, side prio {_SIDE_PRIO}",
                   flush=True)
         for layer in decoders:
             kind = attention_kind(layer.self_attn)
