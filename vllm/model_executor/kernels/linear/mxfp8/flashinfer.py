@@ -251,6 +251,21 @@ _K31_TACTICS = {
                     (80, ((256, 128), (2, 1), True, False, 1))],
     (7168, 6144): [(80, ((128, 64), (1, 4), False, True, 1))],  # shared down
 }
+# Opt-in (K31_MXFP8_TACTICS_HYB=1): fixed tactics for the hybrid decode's TP8 MXFP8 shards at group rows, picked from
+# a cold-weight sweep of every valid tactic on GB300 (output bitwise equal to the default tactic at every swept row).
+# {(N, K): [(min rows, max rows, tactic), ...]}; rows outside every range keep the default.
+_K31_TACTICS_HYB = {
+    (1536, 7168): [(96, 288, ((256, 64), (2, 1), True, False, 1))],  # TP8 shared gate_up slice
+    # KDA in_proj TP8 (6144 + f_a 128 + beta 12, padded by the model to 6288)
+    (6288, 7168): [(96, 156, ((128, 64), (1, 4), False, True, 1)),
+                   (157, 216, ((256, 64), (2, 1), True, False, 1)),
+                   (217, 288, ((256, 128), (2, 4), False, True, 1))],
+    (7168, 1536): [(96, 120, ((128, 64), (1, 1), False, False, 1)),  # KDA o_proj TP8
+                   (121, 240, ((256, 128), (2, 1), False, False, 1)),
+                   (241, 288, ((256, 64), (4, 1), True, False, 1))],
+    (7168, 768): [(96, 120, ((128, 64), (1, 1), False, False, 1)),  # TP8 shared down slice
+                  (241, 288, ((128, 64), (1, 1), True, False, 1))],
+}
 _k31_cache: dict = {}
 
 
@@ -263,8 +278,12 @@ def _k31_tactic_mm(a, b, a_descale, b_descale, out_dtype):
     K, N = b.shape
     plan = _K31_TACTICS.get((N, K))
     if plan is None or not 33 <= m <= 80:
-        return None
-    tactic = next((t for max_m, t in plan if m <= max_m), None)
+        hyb = _K31_TACTICS_HYB.get((N, K)) if os.environ.get("K31_MXFP8_TACTICS_HYB") == "1" else None
+        tactic = next((t for lo, hi, t in hyb if lo <= m <= hi), None) if hyb else None
+        if tactic is None:
+            return None
+    else:
+        tactic = next((t for max_m, t in plan if m <= max_m), None)
     from flashinfer.gemm import gemm_base as gb
     from flashinfer.utils import get_compute_capability
 
