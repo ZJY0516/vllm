@@ -27,6 +27,7 @@ Precision is the stock layer's at every stage (BF16 GEMMs with FP32 accumulation
 BF16 all-reduces); only the attention's summation order differs.
 """
 
+import os
 from typing import Any
 
 from vllm.distributed import tensor_model_parallel_all_reduce as all_reduce
@@ -166,6 +167,255 @@ def run_stock_moe(module, x):
     return sp_all_gather(module(sp_shard(x)))[: x.shape[0]]
 
 
+# Opt-in hybrid-step MoE with the shared expert TP-sharded over the group (all off by default):
+#   VLLM_K31_HYB_TPMOE=1        TpSharedMoe: one TP all-reduce replaces the stock all-gather
+#   VLLM_K31_HYB_TPMOE_SIDE=1   the shared partial on a side stream
+#   VLLM_K31_HYB_TPMOE_SK=1     the shard's router and latent down on the split-K core
+#   VLLM_K31_HYB_TPMOE_MX=1     MXFP8 slices of an MXFP8 (NVFP4 checkpoint) shared expert
+#   VLLM_K31_HYB_TPMOE_CHECK=N  compare the first N eager calls with the stock MoE (debug)
+_TPMOE = os.environ.get("VLLM_K31_HYB_TPMOE", "0") == "1"
+_TPMOE_CHECK = int(os.environ.get("VLLM_K31_HYB_TPMOE_CHECK", "0") or 0)
+_TPMOE_SIDE = os.environ.get("VLLM_K31_HYB_TPMOE_SIDE", "0") == "1"
+_TPMOE_SK = os.environ.get("VLLM_K31_HYB_TPMOE_SK", "0") == "1"
+_SIDE = []
+
+
+def _side_stream():
+    import torch
+
+    if not _SIDE:
+        _SIDE.append(torch.cuda.Stream())
+    return _SIDE[0]
+
+
+def _unswizzle_mxfp8_scale(flat, n, kc):
+    """The [n, kc] UE8M0 block scales of a 128x4-swizzled scale buffer (FlashInfer /
+    vLLM `swizzle_mxfp8_scale` layout: rows padded to 128, scale columns to 4)."""
+    import torch
+
+    kp = (kc + 3) // 4 * 4
+    r = torch.arange(n, device=flat.device).view(-1, 1)
+    c = torch.arange(kc, device=flat.device).view(1, -1)
+    off = (c % 4) + (c // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + (r // 128) * (128 * kp)
+    return flat.reshape(-1)[off.reshape(-1)].view(n, kc)
+
+
+class MxShard:
+    """A row and/or K-column slice of a stock
+    MXFP8 linear as its own MXFP8 linear, run by the stock layer's kernel class (the
+    same E4M3 codes and UE8M0 block scales, re-laid out for the slice; K slices on
+    32-element block boundaries, so the activation's block quantization of the slice
+    equals the slice of the full quantization)."""
+
+    def __init__(self, linear, rows=None, cols=None):
+        import torch
+        from torch import nn
+
+        from vllm.model_executor.kernels.linear.mxfp8.Mxfp8LinearKernel import (
+            Mxfp8LinearLayerConfig,
+        )
+
+        kernel = linear.quant_method.kernel
+        n, k = output_rows(linear), linear.input_size_per_partition
+        w = linear.weight
+        w_nk = w if tuple(w.shape) == (n, k) else w.t()
+        assert tuple(w_nk.shape) == (n, k) and w_nk.dtype == torch.float8_e4m3fn
+        s2d = _unswizzle_mxfp8_scale(linear.weight_scale.data.view(torch.uint8), n, k // 32)
+        if rows is not None:
+            w_nk, s2d = w_nk[rows], s2d[rows]
+        if cols is not None:
+            assert cols.start % 32 == 0 and cols.stop % 32 == 0
+            w_nk = w_nk[:, cols]
+            s2d = s2d[:, cols.start // 32 : cols.stop // 32]
+        layer = nn.Module()
+        layer.weight = nn.Parameter(w_nk.contiguous(), requires_grad=False)
+        layer.weight_scale = nn.Parameter(s2d.contiguous(), requires_grad=False)
+        layer.params_dtype = linear.params_dtype
+        self.n, self.k = layer.weight.shape
+        self.kernel = type(kernel)(Mxfp8LinearLayerConfig(weight_shape=(self.n, self.k)))
+        self.kernel.process_weights_after_loading(layer)
+        self.layer = layer
+
+    def __call__(self, x):
+        return self.kernel.apply_weights(self.layer, x)
+
+
+class TpSharedMoe:
+    """A hybrid-step MoE layer with the shared expert TP-sharded over the group.
+
+    Every TP rank already holds all group rows after the attention all-reduce, so
+    the shared expert needs no gather: each rank computes its 1/G intermediate slice
+    for all rows (gate/up row slices and a down column slice of the stock replicated
+    weights, as views) and gets a partial of the full shared output. The routed path
+    runs as stock on this rank's row shard (router, latent down, MegaMoE, latent norm,
+    up-projection accumulated into the partial's own rows). One TP all-reduce then
+    sums the partials and places every shard's routed output, replacing the stock
+    all-gather. Precision: BF16 GEMMs with FP32 accumulation; the shared expert's
+    down projection is summed over the G partials by the all-reduce (the stock
+    `VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT` arithmetic)."""
+
+    def __init__(self, moe, tp, rank, shards=()):
+        from ..cutedsl.moe.ep.layer import pack_front
+
+        se = moe.shared_experts
+        self.mx = mxfp8_linear(se.gate_up_proj) and mxfp8_linear(se.down_proj)
+        if self.mx:
+            # MXFP8 shared expert (NVFP4 checkpoint): this rank's [gate | up] row
+            # slice and down K-column slice as their own MXFP8 linears (copies of the
+            # slices, ~1/G of the shared weights; the stock replicated weights stay).
+            import torch
+
+            inter = output_rows(se.gate_up_proj) // 2
+            part = inter // tp
+            lo, hi = rank * part, (rank + 1) * part
+            dev = se.gate_up_proj.weight.device
+            rows = torch.cat([torch.arange(lo, hi), torch.arange(inter + lo, inter + hi)]).to(dev)
+            self.mx_gate_up = MxShard(se.gate_up_proj, rows=rows)
+            self.mx_down = MxShard(se.down_proj, cols=slice(lo, hi))
+            self.gate = self.up = self.down = None
+        else:
+            # Pack [shared gate_up | latent down] now (as DepMoe would later): the views
+            # below then share that storage, so a later pack_front neither copies the
+            # weights again nor moves them (it returns the same packed tensor).
+            pack_front(moe)
+            gate_up, down = se.gate_up_proj.weight, se.down_proj.weight
+            inter = gate_up.shape[0] // 2
+            part = inter // tp
+            lo, hi = rank * part, (rank + 1) * part
+            self.gate = gate_up[lo:hi]
+            self.up = gate_up[inter + lo : inter + hi]
+            self.down = down[:, lo:hi]
+        self.act, self.moe, self.tp, self.rank = se.act_fn, moe, tp, rank
+        self.calls = 0
+        self.sk_router = self.sk_down = None
+        if _TPMOE_SK:
+            # The shard's router and latent down projection on the split-K core the
+            # DEP EpMoeLayer uses (FP32 accumulation, split-K reduced in FP32; FP32
+            # router logits), over the stock weights (no copy). Shards past the
+            # 128-token tile run the stock cuBLAS pair.
+            import torch
+
+            from ..cutedsl.gemm.projection import PreparedProjection
+            from ..cutedsl.moe.ep.layer import front_tactic
+
+            rows = sorted({s for s in shards if 0 < s <= 128})
+            gate, down = moe.gate.weight, moe.routed_expert_down_proj.weight
+            if rows and gate.dtype == down.dtype == torch.bfloat16:
+                router = {s: front_tactic(s, split=4 if s <= 32 else 2) for s in rows}
+                latent = {s: front_tactic(s, split=2) for s in rows}
+                self.sk_router = PreparedProjection(
+                    gate, router, output_dtype=torch.float32
+                ).prepare()
+                self.sk_down = PreparedProjection(down, latent).prepare()
+                self.ptrs = (gate.data_ptr(), down.data_ptr())
+
+    def run(self, x):
+        import torch
+
+        rows, tp = x.shape[0], self.tp
+        pad = (-rows) % tp
+        if pad:
+            x = torch.nn.functional.pad(x, (0, 0, 0, pad))
+        chunk = x.shape[0] // tp
+        own = slice(self.rank * chunk, (self.rank + 1) * chunk)
+        moe = self.moe
+        side = _side_stream() if _TPMOE_SIDE else None
+        if side is None:
+            out = self.shared(x)
+        elif self.mx:
+            main = torch.cuda.current_stream()
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                out = self.shared(x)
+                out.record_stream(main)
+        else:
+            # The shared partial (all rows) on a side stream beside the router and
+            # latent down projection of this rank's rows; joined before the up
+            # projection accumulates into it.
+            out = x.new_empty((x.shape[0], x.shape[1]))
+            main = torch.cuda.current_stream()
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                self.shared(x, out)
+        xs = x[own]
+        if self.sk_down is not None and self.ptrs != (
+            moe.gate.weight.data_ptr(),
+            moe.routed_expert_down_proj.weight.data_ptr(),
+        ):
+            # The weights moved after the maps were built (e.g. a later
+            # pack_front): serve this layer with the stock pair from now on.
+            print("K31_HYB_TPMOE_SK weights moved; stock router/down", flush=True)
+            self.sk_router = self.sk_down = None
+        if self.sk_down is not None and chunk in self.sk_down.kernels:
+            routed, weights, ids = self.front(xs)
+        else:
+            routed, weights, ids = moe._maybe_overlap_router_and_down_proj(xs)
+        latent = moe.experts(routed, weights, ids)
+        if side is not None:
+            torch.cuda.current_stream().wait_stream(side)
+        moe.routed_output_transform(latent, residual=out[own])
+        return all_reduce(out)[:rows]
+
+    def front(self, xs):
+        """Router logits (FP32) + stock grouped top-k, then the latent down
+        projection, for this rank's rows on the split-K core."""
+        import torch
+
+        from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
+            fused_grouped_topk,
+        )
+
+        moe, s = self.moe, xs.shape[0]
+        logits = torch.empty(s, moe.gate.weight.shape[0], device=xs.device, dtype=torch.float32)
+        self.sk_router.run(xs, logits)
+        weights, ids = fused_grouped_topk(
+            hidden_states=xs,
+            gating_output=logits,
+            topk=moe.experts.top_k,
+            renormalize=moe.moe_renormalize,
+            e_score_correction_bias=moe.gate.e_score_correction_bias.data,
+            num_expert_group=moe.num_expert_group,
+            topk_group=moe.topk_group,
+            scoring_func=moe.moe_router_activation_func,
+            routed_scaling_factor=moe.routed_scaling_factor,
+        )
+        routed = torch.empty(s, moe.routed_expert_down_proj.weight.shape[0], device=xs.device, dtype=xs.dtype)
+        self.sk_down.run(xs, routed)
+        return routed, weights, ids
+
+    def shared(self, x, out=None):
+        import torch
+
+        if self.mx:
+            # stock MXFP8 GEMMs on the slices: [gate | up] -> SiTU-and-mul -> down partial
+            o = self.mx_down(self.act(self.mx_gate_up(x)))
+            return o if out is None else out.copy_(o)
+        gate_up = torch.cat((torch.mm(x, self.gate.t()), torch.mm(x, self.up.t())), 1)
+        if out is None:
+            return torch.mm(self.act(gate_up), self.down.t())
+        return torch.mm(self.act(gate_up), self.down.t(), out=out)
+
+
+def run_moe(layer, x, tpmoe):
+    shared = tpmoe.get(layer.layer_idx)
+    if shared is None:
+        return run_stock_moe(layer.mlp, x)
+    if _TPMOE_CHECK and shared.calls < _TPMOE_CHECK:
+        import torch
+
+        if not torch.cuda.is_current_stream_capturing():
+            shared.calls += 1
+            ref = run_stock_moe(layer.mlp, x).float()
+            new = shared.run(x).float()
+            err = ((new - ref).norm() / ref.norm().clamp_min(1e-30)).item()
+            peak = (new - ref).abs().max().item()
+            print(f"K31_HYB_TPMOE check layer {layer.layer_idx} rows {x.shape[0]} "
+                  f"rel {err:.3e} maxabs {peak:.3e} refmax {ref.abs().max().item():.3e}",
+                  flush=True)
+            return new.to(x.dtype)
+    return shared.run(x)
+
+
 class HybridStep:
     """Builds the hybrid providers on a `SpecializedDecode` and runs its steps."""
 
@@ -205,8 +455,39 @@ class HybridStep:
             (m for m in runtime.wide if m <= ATTENTION_MAX), default=0
         )
         runtime.attention, runtime.feed_forward, runtime.wide_moe = {}, {}, {}
+        self.tpmoe = {}
         if not runtime.wide:
             return
+        if _TPMOE:
+            import torch
+            from vllm.distributed import get_tensor_model_parallel_rank
+
+            rank = get_tensor_model_parallel_rank()
+            for layer in decoders:
+                mlp = layer.mlp
+                se = getattr(mlp, "shared_experts", None)
+                if (
+                    layer.is_moe_layer
+                    and getattr(mlp, "use_mega_moe", False)
+                    and getattr(mlp, "use_sequence_parallel", False)
+                    and se is not None
+                    and not se.shard_sequence_parallel
+                    and se.gemm_rs_ar is None
+                    and mlp.routed_output_transform is not None
+                    and output_rows(se.gate_up_proj) % (2 * runtime.tp) == 0
+                    and (
+                        (se.gate_up_proj.weight.dtype == torch.bfloat16
+                         and se.down_proj.weight.dtype == torch.bfloat16)
+                        or (os.environ.get("VLLM_K31_HYB_TPMOE_MX", "0") == "1"
+                            and mxfp8_linear(se.gate_up_proj) and mxfp8_linear(se.down_proj)
+                            and (output_rows(se.gate_up_proj) // 2 // runtime.tp) % 32 == 0)
+                    )
+                ):
+                    shards = {-(-m // runtime.tp) for m in runtime.wide}
+                    self.tpmoe[layer.layer_idx] = TpSharedMoe(mlp, runtime.tp, rank, shards)
+            print(f"K31_HYB_TPMOE on: {len(self.tpmoe)} MoE layers, tp {runtime.tp} "
+                  f"rank {rank}, mxfp8 shared {sum(t.mx for t in self.tpmoe.values())}",
+                  flush=True)
         for layer in decoders:
             kind = attention_kind(layer.self_attn)
             if (
@@ -252,7 +533,7 @@ class HybridStep:
                     hidden, residual, prefix_sum
                 )
                 if layer.is_moe_layer:
-                    hidden = run_stock_moe(layer.mlp, hidden)
+                    hidden = run_moe(layer, hidden, self.tpmoe)
                 else:
                     hidden = run_dense(layer.mlp, hidden)
                 if index + 1 in runtime.aux_layers:
