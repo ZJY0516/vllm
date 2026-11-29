@@ -18,6 +18,7 @@ from .fused import KdaFused
 from .fused_ws import KdaFusedWS
 from .kernel import KdaSplit, KdaSplitB, KdaSplitChunk
 from .specialized import KdaWS
+from .split_ws import KdaSplitWS, KdaSplitWSGlobal
 from .stream import KdaStream
 from .wide import KdaWide
 
@@ -115,6 +116,27 @@ FUSED_SPLIT = ((48, 8), (96, 4), (192, 2), (1 << 30, 1))
 # 48.7, R16 - / 80.8 / 76.2, R64 - / 254.4 / 247.4, R128 - / 491.2 / 468.9.
 FUSED_WS_ITEMS = 192
 
+# K31_KDA_SPLIT=1: the steps that take KdaFusedWS run KdaSplitWS instead (the same
+# per-item math as a prep and a scan kernel, every output bitwise equal), the
+# global-block variant at SPLIT_GLOBAL_ITEMS. B300 serving, FP32 state and conv,
+# q6, 4 replayed, us per layer KdaFusedWS / KdaSplitWS: TP8 R28 30.9 / 24.5, R40
+# 41.3 / 30.5, R48 42.2 / 32.9, R64 56.8 / 43.1.
+KDA_SPLIT = os.environ.get("K31_KDA_SPLIT") == "1"
+SPLIT_GLOBAL_ITEMS = range(577, 901)
+_split_workspaces: dict = {}
+
+
+def split_workspace(device, items, nbytes):
+    """The operand blocks `[items, nbytes]` of KdaSplitWS, shared by the layers
+    (one step's layers run in order on one stream)."""
+    blocks = _split_workspaces.get((device, nbytes))
+    if blocks is None or blocks.shape[0] < items:
+        rows = max(items, 1536)
+        blocks = torch.zeros(rows, nbytes, dtype=torch.uint8, device=device)
+        _split_workspaces[device, nbytes] = blocks
+    return blocks[:items]
+
+
 # K31_KDA8: RecoverSSM verify steps that take KdaSplit, for the request counts by
 # heads per rank in KDA8_TABLE, run KdaSplitB (1: same bits, the record slot read
 # once and the convolution windows split over the output owners) or the chunkwise
@@ -206,6 +228,11 @@ def core(specs, heads, gate_mode, has_bias, device, tokens, record, fused=False)
                 per = max(2, -(-items // sms))
                 ctas = -(-items // per)
                 mode = gate_mode % 2
+                if KDA_SPLIT:
+                    cls = (
+                        KdaSplitWSGlobal if items in SPLIT_GLOBAL_ITEMS else KdaSplitWS
+                    )
+                    return cls(heads, tokens, mode, has_bias, *streamed, items, rq)
                 return KdaFusedWS(heads, tokens, mode, has_bias, *streamed, ctas)
         return KdaFused(heads, tokens, gate_mode % 2, has_bias, fused_split(items))
     sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -253,9 +280,22 @@ def executable(
     scalars = (cutlass.Float32(v) for v in (-5, 128**-0.5, 1e-6))
     kernel = core(specs, heads, gate_mode, has_bias, device, tokens, record, fused)
     with torch.accelerator.device_index(device):
-        return cute.compile(
-            kernel, *args[:13], *scalars, *args[13:], make_fake_stream()
-        )
+        if not isinstance(kernel, KdaSplitWS):
+            return cute.compile(
+                kernel, *args[:13], *scalars, *args[13:], make_fake_stream()
+            )
+        blocks = split_workspace(device, kernel.items, kernel.block_bytes)
+        exe = cute.compile(
+            kernel, *args[:13], *scalars, *args[13:], fake(*layout(blocks)),
+            make_fake_stream(),
+        )  # fmt: skip
+        view = to_cute(blocks, 16)
+
+        def run(*tensors):  # the workspace goes after the op's operands
+            return exe(*tensors[:-1], view, tensors[-1])
+
+        run.workspace = blocks  # type: ignore[attr-defined]
+        return run
 
 
 def deferred_supported(backend, state, lower_bound):
