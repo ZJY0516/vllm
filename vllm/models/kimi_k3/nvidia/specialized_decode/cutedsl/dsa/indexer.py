@@ -52,7 +52,14 @@ from cutlass.cute.runtime import make_fake_stream
 
 from vllm.cute_utils import recast_val
 
-from ..common.host import dynamic_fake, dynamic_view, fake, stream, to_cute
+from ..common.host import (
+    dynamic_fake,
+    dynamic_view,
+    fake,
+    prepare_shared_carveout,
+    stream,
+    to_cute,
+)
 from ..common.policy import batch_table
 from ..common.primitives import (
     asm,
@@ -117,6 +124,12 @@ def bulk_g2s(dst, src, barrier, size):
     code = "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
     code += "[$0], [$1], $3, [$2];"
     return code, "r,l,r,r,~{memory}", (dst, src, barrier, Int32(size))
+
+
+@asm()
+def exit_thread():
+    """End the calling thread (a CTA's threads call it together to end the CTA)."""
+    return "exit;", "~{memory}", ()
 
 
 @asm()
@@ -458,6 +471,8 @@ class IndexerScore:
         self.rows, self.q, self.ctas, self.topk = rows, q, ctas, topk
         self.pitch, self.fp4 = pitch, fp4
         self.prefetch = S22_SCORE_PREFETCH and pitch > 0
+        # K31_SCO (DCP, MXFP4): the tile schedule, SCO_STAGES key stages.
+        self.sco = SCO and pitch > 0 and fp4
         # The epilogue's TMEM accumulators and warpgroups per accumulator.
         self.epi_groups, self.epi_split = score_epilogue(q)
         self.epi_warps = 4 * self.epi_groups * self.epi_split
@@ -467,6 +482,8 @@ class IndexerScore:
         # Key tiles in flight per SM (memory-level parallelism: ~100 KB keeps the
         # HBM busy): 12 MXFP4 tiles of 8.5 KB, 6 FP8 tiles of 16.5 KB.
         self.stages = FP4_STAGES if fp4 else fp8_stages(q)
+        if self.sco:
+            self.stages = SCO_STAGES
         self.n = q * HEADS
         self.tiler = (TILE, self.n, DIM)
         # TMEM accumulators (self.epi_groups, one per epilogue warpgroup; FP4: one when
@@ -581,6 +598,43 @@ class IndexerScore:
         )
 
     @cute.jit
+    def schedule(self, row_ends, sStart, tidx, warp, lane):
+        """sStart[r] = the first global tile of request r (row ends are step
+        metadata, written before the graph runs); returns the request count."""
+        Q = self.q
+        requests = row_ends.shape[0] // Q
+        for r in cutlass.range(tidx, requests, self.score_threads, unroll=1):
+            sStart[r + 1] = request_tiles(row_ends, r, Q, self.topk)
+        cute.arch.sync_threads()
+        if warp == 0:
+            carry = Int32(0)
+            for base in cutlass.range(0, requests, 32, unroll=1):
+                r = base + lane
+                tiles = Int32(0)
+                if r < requests:
+                    tiles = sStart[r + 1]
+                tiles = Int32(warp_inclusive(Uint32(tiles), lane))
+                if r < requests:
+                    sStart[r + 1] = carry + tiles
+                carry += cute.arch.shuffle_sync(tiles, 31)
+            if lane == 0:
+                sStart[0] = Int32(0)
+        cute.arch.sync_threads()
+        return requests
+
+    @cute.jit
+    def tile_range(self, total: Int32, bid):
+        """CTA `bid`'s global tiles [lo, hi) of `total`: equal ranges, or under
+        K31_SCO with at most one tile per CTA, tile `bid` (low block ids first)."""
+        lo = Int32((Int64(total) * Int64(bid)) // Int64(self.ctas))
+        hi = Int32((Int64(total) * Int64(bid + 1)) // Int64(self.ctas))
+        if cutlass.const_expr(self.sco):  # noqa: SIM102
+            if total <= Int32(self.ctas):
+                lo = cutlass.min(Int32(bid), total)
+                hi = cutlass.min(Int32(bid) + Int32(1), total)
+        return lo, hi
+
+    @cute.jit
     def row_weights(
         self, sW, qs, lo: cutlass.Constexpr[int], hi: cutlass.Constexpr[int]
     ):
@@ -602,12 +656,16 @@ class IndexerScore:
         """One epilogue warpgroup's tiles of an item: rows [lo, hi) of every tile
         whose accumulator it owns (nothing but the barriers for an empty range).
         Only these rows' head weights are loaded, so a split epilogue keeps its
-        own half of them in registers."""
+        own half of them in registers (K31_SCO: none; rows_out reads each row's
+        when it sums that row)."""
         k0, ntile, it0, acc, lt, qs, row0, pitch = item
         kv_full, sc_empty, acc_full, acc_empty = bars
         sSc, sW, sEnd, t2r, tAll, cD, bases = views
         ACCS = self.accs
-        weights = self.row_weights(sW, qs, lo, hi)
+        if cutlass.const_expr(self.sco):
+            weights = None
+        else:
+            weights = self.row_weights(sW, qs, lo, hi)
         for t in cutlass.range(ntile, unroll=1):
             it = it0 + t
             if it % ACCS == acc:
@@ -679,6 +737,10 @@ class IndexerScore:
         cute.arch.mbarrier_arrive(release)
         for tok in cutlass.range_constexpr(lo, hi):
             pairs = packed[tok - lo]
+            if cutlass.const_expr(self.sco):  # this row's head weights, now
+                row_w = self.row_weights(sW, qs, tok, tok + 1)[0]
+            else:
+                row_w = weights[tok - lo]
             # Stock's precision (DeepGEMM SM100 paged MQA logits): each head's
             # relu(q . k) rounded to BF16, the BF16 head weights accumulated by
             # BF16 FMAs in two BF16x2 sums (heads 4i, 4i + 1 and 4i + 2, 4i + 3),
@@ -688,7 +750,7 @@ class IndexerScore:
             s0 = Uint32(0)
             s1 = Uint32(0)
             for h in cutlass.range_constexpr(0, HEADS, 8):
-                w = weights[tok - lo][h // 2 : h // 2 + 4]
+                w = row_w[h // 2 : h // 2 + 4]
                 s0 = fma_bf16x2(pairs[h // 2], w[0], s0)
                 s1 = fma_bf16x2(pairs[h // 2 + 1], w[1], s1)
                 s0 = fma_bf16x2(pairs[h // 2 + 2], w[2], s0)
@@ -906,6 +968,14 @@ class IndexerScore:
         q_empty = st.q_empty.data_ptr()
         acc_full = st.acc_full.data_ptr()
         acc_empty = st.acc_empty.data_ptr()
+        if cutlass.const_expr(self.sco):
+            # K31_SCO: the schedule before the barriers, the TMEM allocation and
+            # the PDL wait. A CTA without a tile ends here (CTA 0 always waits, so
+            # the scorer still completes after the kernel before it).
+            requests = self.schedule(row_ends, sStart, tidx, warp, lane)
+            lo, hi = self.tile_range(sStart[requests], bid)
+            if (lo >= hi) & (bid != 0):
+                exit_thread()
         if tidx == 0:
             for i in cutlass.range_constexpr(self.stages):
                 cute.arch.mbarrier_init(kv_full + i, 1)
@@ -936,35 +1006,18 @@ class IndexerScore:
         acc_fake = mma.make_fragment_C(cute.append(acc_shape, self.epi_groups))
         tAcc = cute.make_tensor(tmem_ptr, acc_fake.layout)
 
-        # The schedule: sStart[r] = first global tile of request r (row ends are
-        # step metadata, written before the graph runs).
-        requests = row_ends.shape[0] // Q
-        for r in cutlass.range(tidx, requests, self.score_threads, unroll=1):
-            sStart[r + 1] = request_tiles(row_ends, r, Q, self.topk)
-        cute.arch.sync_threads()
-        if warp == 0:
-            carry = Int32(0)
-            for base in cutlass.range(0, requests, 32, unroll=1):
-                r = base + lane
-                tiles = Int32(0)
-                if r < requests:
-                    tiles = sStart[r + 1]
-                tiles = Int32(warp_inclusive(Uint32(tiles), lane))
-                if r < requests:
-                    sStart[r + 1] = carry + tiles
-                carry += cute.arch.shuffle_sync(tiles, 31)
-            if lane == 0:
-                sStart[0] = Int32(0)
-        cute.arch.sync_threads()
+        if cutlass.const_expr(self.sco):
+            cute.arch.sync_threads()
+        else:
+            requests = self.schedule(row_ends, sStart, tidx, warp, lane)
         if cutlass.const_expr(self.prefetch):
             if warp != self.producer:  # the producer waits after its prefetch
                 cute.arch.griddepcontrol_wait()
         else:
             cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
-        total = sStart[requests]
-        lo = Int32((Int64(total) * Int64(bid)) // Int64(self.ctas))
-        hi = Int32((Int64(total) * Int64(bid + 1)) // Int64(self.ctas))
+        if cutlass.const_expr(not self.sco):
+            lo, hi = self.tile_range(sStart[requests], bid)
         r_lo = _first_request(sStart, requests, lo)
 
         if cutlass.const_expr(self.fp4):
@@ -2015,6 +2068,20 @@ if os.environ.get("K31_S22LC_TABLE"):  # the DCP8 table, for A/B runs
 # the kernel before (DsaIndex: this step's keys and query) finishes. The same tiles
 # and stages in the same order, so the same logits. Opt-in; default off.
 S22_SCORE_PREFETCH = os.environ.get("K31_S22SP", "0") == "1"
+# K31_SCO=1 (DCP scorer on MXFP4 keys, `pitch` > 0): a tile schedule that puts the
+# step's tiles on the scorer CTAs that launch first. Each CTA computes the schedule
+# before the PDL wait (the row ends are step metadata, written before the graph
+# runs). With at most one tile per CTA, CTA `bid` < T scores tile `bid`
+# (IndexerScore.tile_range; the stock ranges spread the tiles over every CTA); with
+# more, the stock key-balanced ranges stay. A CTA without a tile exits before it
+# allocates anything (CTA 0 always waits, so the scorer still completes after the
+# kernel before it). SCO_STAGES key stages, the 100 % shared-memory carveout
+# IndexFront also asks for and each row's head weights read right before its FMA
+# chain (fewer live registers) let a scorer CTA share an SM with IndexFront, so under
+# K31_S22SP the old-key tiles are in flight before the wait. The same tiles, MMAs and
+# epilogue arithmetic: the same logits. Opt-in; default off.
+SCO = os.environ.get("K31_SCO", "0") == "1"
+SCO_STAGES = 6  # key tiles in flight per CTA under K31_SCO (FP4_STAGES otherwise)
 # A cluster's shared words (CTA 0's copy is the cluster's): this CTA's candidate count
 # and pass-4 count, then the shares' candidate prefix and total (CTA-local).
 XC_COUNT, XC_SLOTS, XC_PREFIX = 0, 1, 2
@@ -2866,6 +2933,8 @@ def compile_indexer(
         args: tuple = query, weights, key_view, scale_view, *table, ends, scratch, tops
         args += (q_scales, s)
         score_kernel = cute.compile(score, *args)
+        if score.sco:  # beside IndexFront (which asks for the same carveout)
+            score_kernel = prepare_shared_carveout(score_kernel, device, 100)
         if pitch:
             if not packed:
                 return score_kernel, None
