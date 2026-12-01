@@ -29,6 +29,8 @@ summation order of the 256-term bias dot product differs from cuBLAS's GEMV, as
 any GEMM tiling may; ties keep the first token as vLLM's two-level argmax does.
 """
 
+import os
+
 import torch
 
 from vllm.logger import init_logger
@@ -771,6 +773,17 @@ def _markov_cache_scatter_kernel(
     tl.store(cache_ptr + crow * cache_stride0 + step * cache_stride1 + v, x, mask=m)
 
 
+def _gather_final(comm, final):
+    """[M, V / TP] -> [M, V]: the mailbox gather, or vLLM's TP all-gather above its
+    rows (`ShardedMarkov.rows_cap` > ROWS_CAP)."""
+    full = comm.gather_logits(final)
+    if full is None:
+        from vllm.distributed import get_tp_group
+
+        full = get_tp_group().all_gather(final, dim=-1)
+    return full
+
+
 SCATTER_BLOCK = 2048
 SHARD_VB = 64
 
@@ -794,7 +807,9 @@ class ShardedMarkov:
         # Requests per call (the per-request scratch) and sampled rows (R * k: the
         # logits gather's mailbox rows).
         self.max_rows = min(max_rows, ROWS_CAP)
-        self.rows_cap = ROWS_CAP
+        # K31_S31MK_ROWS: serve up to that many sampled rows; above ROWS_CAP the
+        # final logits gather takes vLLM's TP all-gather (same [M, V] layout).
+        self.rows_cap = max(ROWS_CAP, int(os.environ.get("K31_S31MK_ROWS", "0") or 0))
         self.calls = 0
         self.off = False
         self.device = device
@@ -955,7 +970,7 @@ class ShardedMarkov:
                 W_POW2=triton.next_power_of_2(self.tp),
                 STEP=step,
             )
-        full = self.comm.gather_logits(final)
+        full = _gather_final(self.comm, final)
         cache = spec.draft_logits.values
         _markov_cache_scatter_kernel[
             (num_reqs * n_spec, triton.cdiv(self.vocab, SCATTER_BLOCK))
@@ -1630,7 +1645,7 @@ class ShardedMarkovSteps:
                 "DSpark Markov one-launch steps: launched a kernel other than the "
                 "one checked at build (cooperative launch still checks residency)"
             )
-        full = self.comm.gather_logits(final)
+        full = _gather_final(self.comm, final)
         cache = spec.draft_logits.values
         _markov_cache_scatter_kernel[
             (num_reqs * n_spec, triton.cdiv(self.vocab, SCATTER_BLOCK))
