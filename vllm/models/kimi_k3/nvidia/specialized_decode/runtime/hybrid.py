@@ -182,6 +182,71 @@ _SIDE = []
 # (negative = higher), so its work takes freed SMs before MegaMoE does.
 _SIDE_PRIO = os.environ.get("K31_HYB_SIDE_PRIO")
 _PRE = []
+# Opt-in, both off by default (bitwise-identical outputs either way):
+#   VLLM_K31_HYB_NOPAD=1    group rows not a multiple of tp: the TpSharedMoe layers'
+#                           AttnRes writes into one zero-padded buffer per step instead
+#                           of a per-layer pad copy between AttnRes and the router
+#   VLLM_K31_HYB_DSTREAM=1  (any non-zero value) the shard's latent down projection runs
+#                           on its own stream, forked right after the router launch,
+#                           beside the top-k -> pre-dispatch chain instead of after it
+_NOPAD = os.environ.get("VLLM_K31_HYB_NOPAD", "0") == "1"
+_DSTREAM = os.environ.get("VLLM_K31_HYB_DSTREAM", "0") not in ("", "0")
+_DOWN = []
+
+
+def _down_stream():
+    import torch
+
+    if not _DOWN:
+        _DOWN.append(torch.cuda.Stream())
+    return _DOWN[0]
+
+
+def _post_attn_norm_into(layer, hidden, residual, prefix_sum, buf):
+    """`layer._post_attn_norm` with the AttnRes output written into `buf`'s first
+    rows (native kernel only; any other case runs the stock call)."""
+    import torch
+
+    from vllm.platforms import current_platform
+
+    if not getattr(layer, "use_attn_res", False) or prefix_sum is None:
+        return layer._post_attn_norm(hidden, residual, prefix_sum)
+    if layer.is_block_write_layer:
+        prefix, delta = hidden, None
+    else:
+        prefix, delta = prefix_sum, hidden
+    blocks = layer.prev_valid_blocks + layer.is_block_write_layer
+    rows, size = prefix.shape
+    if not (
+        size == 7168
+        and buf.shape[1] == size
+        and buf.shape[0] >= rows
+        and buf.dtype == prefix.dtype
+        and prefix.stride(-1) == 1
+        and prefix.stride(0) == size
+        and (delta is None or (delta.stride(-1) == 1 and delta.stride(0) == size))
+        and residual.stride(-1) == 1
+        and 0 <= blocks <= 8
+        and blocks <= residual.shape[1]
+        and current_platform.is_device_capability_family(100)
+        and hasattr(torch.ops._C, "kimi_k3_attn_res")
+    ):
+        return layer._post_attn_norm(hidden, residual, prefix_sum)
+    out = buf[:rows]
+    torch.ops._C.kimi_k3_attn_res(
+        prefix,
+        delta,
+        residual,
+        layer.mlp_res_norm.weight,
+        layer.mlp_res_proj.weight.squeeze(0),
+        layer.post_attention_layernorm.weight,
+        out,
+        blocks,
+        -1,
+        layer.mlp_res_norm.variance_epsilon,
+        layer.post_attention_layernorm.variance_epsilon,
+    )
+    return out, prefix if layer.is_block_write_layer else prefix_sum, residual
 
 
 def _side_stream():
@@ -335,13 +400,17 @@ class TpSharedMoe:
 
             self.pre_events = [torch.cuda.Event() for _ in range(2)]
 
-    def run(self, x):
+    def run(self, x, padded=None):
         import torch
 
         rows, tp = x.shape[0], self.tp
         pad = (-rows) % tp
         if pad:
-            x = torch.nn.functional.pad(x, (0, 0, 0, pad))
+            if padded is not None and padded.shape[0] == rows + pad:
+                # x is padded[:rows]; its padding rows are zero (HybridStep.run)
+                x = padded
+            else:
+                x = torch.nn.functional.pad(x, (0, 0, 0, pad))
         chunk = x.shape[0] // tp
         own = slice(self.rank * chunk, (self.rank + 1) * chunk)
         moe = self.moe
@@ -392,8 +461,14 @@ class TpSharedMoe:
         )
 
         moe, s = self.moe, xs.shape[0]
+        down = None
+        if _DSTREAM:
+            routed = xs.new_empty(s, moe.routed_expert_down_proj.weight.shape[0])
         logits = torch.empty(s, moe.gate.weight.shape[0], device=xs.device, dtype=torch.float32)
         self.sk_router.run(xs, logits)
+        if _DSTREAM:
+            # The down projection needs only xs: overlap it with top-k and pre-dispatch.
+            down = self._fork_down(xs, routed)
         weights, ids = fused_grouped_topk(
             hidden_states=xs,
             gating_output=logits,
@@ -416,9 +491,21 @@ class TpSharedMoe:
                 moe.experts.k31_predispatch(weights, ids)
                 ev_p.record(pre)
             moe.experts._k31_pre_event = ev_p
+        if down is not None:
+            torch.cuda.current_stream().wait_stream(down)
+            return routed, weights, ids
         routed = torch.empty(s, moe.routed_expert_down_proj.weight.shape[0], device=xs.device, dtype=xs.dtype)
         self.sk_down.run(xs, routed)
         return routed, weights, ids
+
+    def _fork_down(self, xs, routed):
+        import torch
+
+        down = _down_stream()
+        down.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(down):
+            self.sk_down.run(xs, routed)
+        return down
 
     def shared(self, x, out=None):
         import torch
@@ -433,7 +520,7 @@ class TpSharedMoe:
         return torch.mm(self.act(gate_up), self.down.t(), out=out)
 
 
-def run_moe(layer, x, tpmoe):
+def run_moe(layer, x, tpmoe, padded=None):
     shared = tpmoe.get(layer.layer_idx)
     if shared is None:
         return run_stock_moe(layer.mlp, x)
@@ -450,6 +537,8 @@ def run_moe(layer, x, tpmoe):
                   f"rel {err:.3e} maxabs {peak:.3e} refmax {ref.abs().max().item():.3e}",
                   flush=True)
             return new.to(x.dtype)
+    if padded is not None and x.data_ptr() == padded.data_ptr():
+        return shared.run(x, padded)
     return shared.run(x)
 
 
@@ -556,6 +645,11 @@ class HybridStep:
         aux = [x] if backbone.start_layer in runtime.aux_layers else []
         residual = x.new_empty(b, backbone.num_attn_res_blocks, x.shape[1])
         prefix_sum, hidden = x, None
+        pbuf = None
+        if _NOPAD and self.tpmoe and b % runtime.tp:
+            # One zero-padded AttnRes output buffer for every TpSharedMoe layer of the
+            # step (rows past b stay zero: AttnRes writes rows < b, the MoE reads them).
+            pbuf = x.new_zeros(b + (-b) % runtime.tp, x.shape[1])
         try:
             for layer, md in zip(runtime.layers, step.metadata):
                 index = layer.layer_idx
@@ -568,11 +662,16 @@ class HybridStep:
                     hidden = attention.run_wide(hidden, caches, md, slots, q)
                 else:
                     hidden = all_reduce(layer._run_self_attn(positions, hidden))
-                hidden, prefix_sum, residual = layer._post_attn_norm(
-                    hidden, residual, prefix_sum
-                )
+                if pbuf is not None and index in self.tpmoe:
+                    hidden, prefix_sum, residual = _post_attn_norm_into(
+                        layer, hidden, residual, prefix_sum, pbuf
+                    )
+                else:
+                    hidden, prefix_sum, residual = layer._post_attn_norm(
+                        hidden, residual, prefix_sum
+                    )
                 if layer.is_moe_layer:
-                    hidden = run_moe(layer, hidden, self.tpmoe)
+                    hidden = run_moe(layer, hidden, self.tpmoe, pbuf)
                 else:
                     hidden = run_dense(layer.mlp, hidden)
                 if index + 1 in runtime.aux_layers:
