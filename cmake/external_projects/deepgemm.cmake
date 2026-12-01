@@ -10,7 +10,8 @@ endif()
 
 # Opt-in build option for Kimi K3 images only: also apply
 # deepgemm_nvfp4_mega_moe_situ_k31.patch (SiTU in place of SwiGLU in the NVFP4
-# Mega MoE epilogue, so other NVFP4 Mega MoE models must not use the build).
+# Mega MoE epilogue, so other NVFP4 Mega MoE models must not use the build)
+# and deepgemm_nvfp4_mega_moe_fold_k31.patch on top of it.
 # It can be set as an environment variable or passed as a cmake argument.
 if (DEFINED ENV{VLLM_K31_NVFP4_SITU_PATCH})
   set(VLLM_K31_NVFP4_SITU_PATCH $ENV{VLLM_K31_NVFP4_SITU_PATCH})
@@ -89,14 +90,30 @@ else()
   #   deepgemm_nvfp4_mega_moe_situ_k31.patch (only with VLLM_K31_NVFP4_SITU_PATCH):
   #   Kimi K3 SiTU in the NVFP4 Mega MoE epilogue in place of SwiGLU, static
   #   checkpoint input scales and an optional pre-dispatched launch.
+  #   deepgemm_nvfp4_mega_moe_fold_k31.patch (only with VLLM_K31_NVFP4_SITU_PATCH,
+  #   after the SiTU patch): an optional fold launch of a pre-dispatched NVFP4
+  #   Mega MoE launch (TP-sliced latent in and out) for tensor-parallel decode.
   set(_dg_patches
       "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_mega_moe_situ_fixed_cost.patch"
       "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_mqa_logits_tmem_prefetch.patch")
-  if(VLLM_K31_NVFP4_SITU_PATCH)
-    list(APPEND _dg_patches
-      "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_nvfp4_mega_moe_situ_k31.patch")
-  endif()
   find_package(Git REQUIRED)
+  if(VLLM_K31_NVFP4_SITU_PATCH)
+    set(_dg_situ_patch
+      "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_nvfp4_mega_moe_situ_k31.patch")
+    set(_dg_fold_patch
+      "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_nvfp4_mega_moe_fold_k31.patch")
+    # The fold patch edits lines the SiTU patch adds, so once the fold patch is
+    # in the tree the SiTU patch no longer reverse-applies: it is in too.
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_dg_fold_patch}"
+      WORKING_DIRECTORY "${deepgemm_SOURCE_DIR}"
+      RESULT_VARIABLE _dg_fold_present
+      OUTPUT_QUIET ERROR_QUIET)
+    if(NOT _dg_fold_present EQUAL 0)
+      list(APPEND _dg_patches "${_dg_situ_patch}")
+    endif()
+    list(APPEND _dg_patches "${_dg_fold_patch}")
+  endif()
   foreach(_dg_patch ${_dg_patches})
     execute_process(
       COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_dg_patch}"

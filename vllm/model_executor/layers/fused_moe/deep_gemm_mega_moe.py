@@ -975,7 +975,53 @@ class DeepGemmMegaMoEExperts(nn.Module):
             self._k31_m1_ok = ok
         return ok
 
-    def k31_predispatch(self, topk_weights: torch.Tensor, topk_ids: torch.Tensor) -> None:
+    def k31_fold_enabled(self, tp: int = 8, chunk: int | None = None) -> bool:
+        """Fold launches (opt-in, used by the hybrid TP decode): whether this layer can run fold launches for TP groups of `tp` (= 8) ranks that are
+        consecutive EP ranks in TP order, and (given `chunk`) whether chunk own tokens fit the buffer (the 8 * chunk
+        group rows' slices are packed flat in chunk rows' bytes)."""
+        ok = getattr(self, "_k31_fold_ok", None)
+        if ok is None:
+            ok = False
+            if tp == 8 and self.k31_m1_enabled():
+                from vllm.model_executor.layers.fused_moe import k31_fold, k31_predispatch
+
+                group = self.get_symm_buffer().group
+                ok = k31_predispatch.header_supports_fold() and group.size() % tp == 0
+                if not ok:
+                    logger.warning_once("K31 fold: the MegaMoE header has no fold launch; stock launches")
+                elif not k31_fold.tp_groups_are_ep_blocks(group, tp):
+                    logger.warning_once("K31 fold: TP groups are not consecutive EP ranks; stock launches")
+                    ok = False
+            self._k31_fold_ok = ok
+        return ok and (chunk is None or 0 < chunk <= self.max_num_tokens)
+
+    def k31_fold_sumsq_ok(self, chunk: int) -> bool:
+        """Fold launches: whether a fold launch of `chunk` own tokens publishes the tagged sums of
+        squares (its combine rows leave the reserved tail free); if not, want_sumsq returns None for the sums."""
+        from vllm.model_executor.layers.fused_moe import k31_predispatch
+
+        return k31_predispatch.fold_sumsq_ok(self.get_symm_buffer(), chunk)
+
+    def k31_fold_forward(self, xk: torch.Tensor, topk_weights=None, topk_ids=None, tp: int = 8,
+                         want_sumsq: bool = False):
+        """Fold launches: see k31_fold.fold_forward (y [8 chunk, hidden/8], or (y, sumsq) with want_sumsq)."""
+        from vllm.model_executor.layers.fused_moe import k31_fold
+
+        return k31_fold.fold_forward(self, xk, topk_weights, topk_ids, tp, want_sumsq)
+
+    def k31_fold_sumsq_tags(self):
+        """Fold launches: (words, epoch) for a norm kernel that waits on the tagged slice sums itself
+        (see k31_predispatch.fold_sumsq_tags); with want_sumsq="tags" k31_fold_forward skips the sum kernel. The views
+        are the same for every layer (shared symmetric buffer). First call outside CUDA graph capture."""
+        tags = getattr(self, "_k31_fold_tags", None)
+        if tags is None:
+            from vllm.model_executor.layers.fused_moe import k31_predispatch
+
+            tags = k31_predispatch.fold_sumsq_tags(self.get_symm_buffer())
+            self._k31_fold_tags = tags
+        return tags
+
+    def k31_predispatch(self, topk_weights: torch.Tensor, topk_ids: torch.Tensor, fold: bool = False) -> None:
         """Pre-dispatch (M1): stage the routing and run the dispatch head of this launch now, on the current stream.
 
         Call right after the router top-k (on a side stream); the next forward() of this layer then stages only
@@ -993,7 +1039,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         symm_buffer = self.get_symm_buffer()
         if (_K31_M1C and k31_predispatch.predispatch_route(
                 symm_buffer, topk_ids, topk_weights, is_padding, num_tokens,
-                eplb_args=_eplb_kernel_args(self.eplb_state))):
+                eplb_args=_eplb_kernel_args(self.eplb_state), fold=fold)):
             if not _K31_M1C_LOGGED:
                 _K31_M1C_LOGGED.append(True)
                 print(f"K31 M1d route stage in the early dispatch kernel: ids {topk_ids.dtype}, "
@@ -1012,7 +1058,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
             eplb_state=self.eplb_state,
             stage="route",
         )
-        k31_predispatch.predispatch(symm_buffer, num_tokens)
+        k31_predispatch.predispatch(symm_buffer, num_tokens, fold=fold)
 
     def forward(
         self,
