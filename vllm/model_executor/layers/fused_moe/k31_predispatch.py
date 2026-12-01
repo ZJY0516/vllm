@@ -237,6 +237,45 @@ k31_mega_predispatch_kernel(int64_t* topk_idx, float* topk_weights_out, const id
     __shared__ uint32_t count[kNumExperts];
     for (uint32_t i = thread_idx; i < kNumExperts; i += kNumThreads)
         count[i] = 0;
+    // The route stage issues every global load it needs in one round before the first barrier (EPLB replica counts and
+    // map into shared memory when they fit, scalars, this thread's first slot, a staged launch's alpha inputs)
+    constexpr uint32_t kK31MapCap = 4 * kNumExperts;
+    __shared__ int32_t k31_rep[kNumExperts];
+    __shared__ int32_t k31_map[kK31MapCap];
+    __shared__ int64_t k31_scalars[2];
+    bool k31_smem_eplb = false;
+    int64_t k31_id0 = -1;
+    float k31_w0 = 0.0f;
+    bool k31_pad0 = false;
+    float k31_alpha0 = 0.0f, k31_a20 = 1.0f, k31_g10 = 0.0f;
+    if constexpr (kRoute) {
+        k31_smem_eplb = eplb.map != nullptr and eplb.num_logical <= static_cast<int64_t>(kNumExperts) and
+                        eplb.num_logical * eplb.map_stride <= static_cast<int64_t>(kK31MapCap);
+        if (k31_smem_eplb) {
+            for (int64_t i = thread_idx; i < eplb.num_logical; i += kNumThreads)
+                k31_rep[i] = static_cast<int32_t>(k31_ld_int(eplb.replicas, i, eplb.rep_bytes));
+            for (int64_t i = thread_idx; i < eplb.num_logical * eplb.map_stride; i += kNumThreads)
+                k31_map[i] = static_cast<int32_t>(k31_ld_int(eplb.map, i, eplb.map_bytes));
+            if (thread_idx == 0) {
+                k31_scalars[0] = k31_ld_int(eplb.record, 0, eplb.rec_bytes);
+                k31_scalars[1] = eplb.unpadded != nullptr ? k31_ld_int(eplb.unpadded, 0, eplb.unp_bytes)
+                                                          : int64_t(0x7FFFFFFFFFFFFFFF);
+            }
+        }
+        if (thread_idx < num_tokens * kNumTopk) {
+            k31_pad0 = route_padding != nullptr and route_padding[thread_idx / kNumTopk];
+            k31_id0 = static_cast<int64_t>(route_ids[thread_idx]);
+            k31_w0 = route_weights[thread_idx];
+        }
+    }
+    if constexpr (kPx) {
+        if (thread_idx < px.num_local_experts) {
+            k31_alpha0 = px.w2_global_scale[thread_idx];
+            if (px.a2 != nullptr)
+                k31_a20 = px.a2[thread_idx];
+            k31_g10 = px.l1_global_scale[thread_idx];
+        }
+    }
     __syncthreads();
 
     // Slots and source indices: this CTA claims all of this rank's slots, so each list is 0 .. n - 1
@@ -245,21 +284,26 @@ k31_mega_predispatch_kernel(int64_t* topk_idx, float* topk_weights_out, const id
         if constexpr (kRoute) {
             // Route stage (no EPLB map): ids as int64 and fp32 weights into the symmetric buffer; a padding
             // token is unrouted (id -1, weight 0)
-            const bool padding = route_padding != nullptr and route_padding[i / kNumTopk];
-            int64_t id = padding ? int64_t(-1) : static_cast<int64_t>(route_ids[i]);
+            const bool first = i == thread_idx;  // loaded before the first barrier
+            const bool padding = first ? k31_pad0 : (route_padding != nullptr and route_padding[i / kNumTopk]);
+            int64_t id = padding ? int64_t(-1) : (first ? k31_id0 : static_cast<int64_t>(route_ids[i]));
             if (eplb.map != nullptr) {
                 // EPLB: as eplb_map_and_record (the token index is this rank's local one)
                 const int64_t token = static_cast<int64_t>(i / kNumTopk);
                 int64_t physical = -1;
                 if (id >= 0 and id < eplb.num_logical) {
-                    const int64_t replicas = k31_ld_int(eplb.replicas, id, eplb.rep_bytes);
+                    const int64_t replicas = k31_smem_eplb ? static_cast<int64_t>(k31_rep[id]) :
+                                                             k31_ld_int(eplb.replicas, id, eplb.rep_bytes);
                     const int64_t hashed = (token * int64_t(2654435769)) & int64_t(0xFFFFFFFF);
-                    physical = k31_ld_int(eplb.map, id * eplb.map_stride + hashed % replicas, eplb.map_bytes);
+                    const int64_t entry = id * eplb.map_stride + hashed % replicas;
+                    physical = k31_smem_eplb ? static_cast<int64_t>(k31_map[entry]) :
+                                               k31_ld_int(eplb.map, entry, eplb.map_bytes);
                 }
-                bool record = k31_ld_int(eplb.record, 0, eplb.rec_bytes) != 0 and physical >= 0 and
-                              physical < eplb.num_physical;
+                const int64_t rec_flag = k31_smem_eplb ? k31_scalars[0] : k31_ld_int(eplb.record, 0, eplb.rec_bytes);
+                bool record = rec_flag != 0 and physical >= 0 and physical < eplb.num_physical;
                 if (eplb.unpadded != nullptr)
-                    record = record and token < k31_ld_int(eplb.unpadded, 0, eplb.unp_bytes);
+                    record = record and token < (k31_smem_eplb ? k31_scalars[1] :
+                                                                 k31_ld_int(eplb.unpadded, 0, eplb.unp_bytes));
                 if (record) {
                     if (eplb.load_bytes == 8)
                         atomicAdd(static_cast<unsigned long long*>(eplb.load) + physical, 1ull);
@@ -269,7 +313,7 @@ k31_mega_predispatch_kernel(int64_t* topk_idx, float* topk_weights_out, const id
                 id = physical;
             }
             topk_idx[i] = id;
-            topk_weights_out[i] = padding ? 0.0f : route_weights[i];
+            topk_weights_out[i] = padding ? 0.0f : (first ? k31_w0 : route_weights[i]);
             expert_idx = static_cast<int>(id);
         } else {
             expert_idx = static_cast<int>(topk_idx[i]);
@@ -295,15 +339,16 @@ k31_mega_predispatch_kernel(int64_t* topk_idx, float* topk_weights_out, const id
         // Staged launch: the per-expert alphas of the fold input staging (the other CTAs stage the inputs), then this CTA's
         // arrival; the last CTA to arrive releases the launch (k31_px_arrive)
         for (uint32_t i = thread_idx; i < px.num_local_experts; i += kNumThreads) {
-            const float alpha = px.w2_global_scale[i];
+            const bool first = i == thread_idx;  // loaded before the first barrier
+            const float alpha = first ? k31_alpha0 : px.w2_global_scale[i];
             if (px.a2 != nullptr) {
-                const float a2 = px.a2[i];
+                const float a2 = first ? k31_a20 : px.a2[i];
                 px.l2_alpha[i] = __fmul_rn(alpha, a2);
                 px.x_scales[i] = a2;
             } else {
                 px.l2_alpha[i] = __fmul_rn(alpha, 1.0f);
             }
-            px.l1_alpha[i] = __fmul_rn(px.l1_global_scale[i], px.static_x_scale);
+            px.l1_alpha[i] = __fmul_rn(first ? k31_g10 : px.l1_global_scale[i], px.static_x_scale);
         }
         k31_px_arrive(workspace, sym_buffer, thread_idx, px.total_ctas);
         return;
