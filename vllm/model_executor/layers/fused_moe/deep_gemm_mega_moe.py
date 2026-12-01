@@ -47,6 +47,8 @@ from vllm.utils.math_utils import cdiv
 _K31_M1C = os.environ.get("K31_M1C", "0") == "1"
 from vllm.model_executor.layers.fused_moe.prepare_megamoe import _eplb_kernel_args  # noqa: E402
 _K31_M1C_LOGGED = []
+# Staged fold launches (opt-in K31_PX): pre-dispatch and input staging in the early kernel (k31_predispatch.px_route)
+_K31_PX_LOGGED = []
 
 logger = init_logger(__name__)
 
@@ -1059,6 +1061,66 @@ class DeepGemmMegaMoEExperts(nn.Module):
             stage="route",
         )
         k31_predispatch.predispatch(symm_buffer, num_tokens, fold=fold)
+
+    def k31_px(self, topk_weights: torch.Tensor, topk_ids: torch.Tensor, xk: torch.Tensor) -> bool:
+        """K31_PX=1 (fold launches): the route stage, the early dispatch and the fold input staging of this launch in
+        one kernel on the current stream (call after the router top-k and the latent down projection); it releases
+        this rank's indices, counts and inputs to every destination with one input-ready word, so the launch has no
+        before-pull barrier. Returns False (nothing launched) when unavailable; the caller pre-dispatches and stages
+        as before."""
+        from vllm.model_executor.layers.fused_moe import k31_predispatch
+
+        if not k31_predispatch.header_supports_px():
+            return False
+        num_tokens = topk_ids.shape[0]
+        self._synchronize_first_launch()
+        is_padding = None
+        if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
+            is_padding = get_forward_context().is_padding
+            if is_padding is not None:
+                is_padding = is_padding[:num_tokens]
+        ok = k31_predispatch.px_route(
+            self.get_symm_buffer(), topk_ids, topk_weights, is_padding, num_tokens, xk,
+            self.x_static_scale or 1.0, self.w2_weight_scale_2, self._l2_alpha, self.w2_input_scale,
+            self.w13_weight_scale_2, self._l1_alpha_ckpt, eplb_args=_eplb_kernel_args(self.eplb_state))
+        if not _K31_PX_LOGGED:
+            _K31_PX_LOGGED.append(True)
+            print(f"K31 PX fold pre-dispatch + staging in one kernel: {ok} (ids {topk_ids.dtype}, "
+                  f"padding {is_padding is not None}, eplb {self.eplb_state is not None})", flush=True)
+        return ok
+
+    def k31_px_split_route(self, topk_weights: torch.Tensor, topk_ids: torch.Tensor, rows: int, slice_: int) -> bool:
+        """K31_PX=2: the routing part of a fold launch's staged early kernel on the current stream (right after the
+        router top-k). If it returns True, k31_px_split_stage must follow for this launch (after the latent down
+        projection); if False, nothing was launched."""
+        from vllm.model_executor.layers.fused_moe import k31_predispatch
+
+        if not k31_predispatch.header_supports_px():
+            return False
+        num_tokens = topk_ids.shape[0]
+        self._synchronize_first_launch()
+        is_padding = None
+        if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
+            is_padding = get_forward_context().is_padding
+            if is_padding is not None:
+                is_padding = is_padding[:num_tokens]
+        ok = k31_predispatch.px_route_part(
+            self.get_symm_buffer(), topk_ids, topk_weights, is_padding, num_tokens, rows, slice_,
+            self.x_static_scale or 1.0, self.w2_weight_scale_2, self._l2_alpha, self.w2_input_scale,
+            self.w13_weight_scale_2, self._l1_alpha_ckpt, eplb_args=_eplb_kernel_args(self.eplb_state))
+        if not _K31_PX_LOGGED:
+            _K31_PX_LOGGED.append(True)
+            print(f"K31 PX split (routing after top-k, staging after the down projection): {ok} "
+                  f"(ids {topk_ids.dtype}, padding {is_padding is not None}, eplb {self.eplb_state is not None})",
+                  flush=True)
+        return ok
+
+    def k31_px_split_stage(self, xk: torch.Tensor) -> None:
+        """K31_PX=2: the staging part of the fold launch whose routing part k31_px_split_route launched."""
+        from vllm.model_executor.layers.fused_moe import k31_predispatch
+
+        k31_predispatch.px_stage_part(self.get_symm_buffer(), xk, self.x_static_scale or 1.0)
+        self._k31_px_split = True
 
     def forward(
         self,

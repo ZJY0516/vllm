@@ -15,11 +15,15 @@ latent:
 Routing (router, top-k, EPLB, slots) stays with each row's owner, as in the stock launch.
 """
 
+import os
+
 import torch
 
 from vllm.triton_utils import tl, triton
 
 FOLD_TP = 8
+# K31_PX=1: pre-dispatch and stage a fold launch with one early kernel (experts.k31_px)
+_PX = os.environ.get("K31_PX", "0") == "1"
 
 
 @triton.jit
@@ -146,15 +150,21 @@ def fold_forward(experts, xk: torch.Tensor, topk_weights=None, topk_ids=None, tp
     assert experts.weight_format.uses_nvfp4_api and experts.ckpt_scales and not experts.has_fused_shared_experts
     pre_event = getattr(experts, "_k31_pre_event", None)
     experts._k31_pre_event = None
+    # K31_PX=2: front() launched this launch's routing (pre stream) and staging (down projection stream)
+    staged = getattr(experts, "_k31_px_split", False)
+    experts._k31_px_split = False
     if pre_event is None:
         assert topk_weights is not None and topk_ids is not None and topk_ids.shape[0] * FOLD_TP == rows, (
             "a fold launch is pre-dispatched: pass this rank's top-k or call k31_predispatch(..., fold=True)")
-        experts.k31_predispatch(topk_weights, topk_ids, fold=True)
+        staged = _PX and experts.k31_px(topk_weights, topk_ids, xk)
+        if not staged:
+            experts.k31_predispatch(topk_weights, topk_ids, fold=True)
     symm_buffer = experts.get_symm_buffer()
     slice_idx = symm_buffer.group.rank() % FOLD_TP
-    quantize_slice(xk, symm_buffer.x, symm_buffer.x_sf, symm_buffer.x_scales, slice_idx,
-                   experts.x_static_scale or 1.0, experts.w2_weight_scale_2, experts._l2_alpha,
-                   experts.w2_input_scale, experts.w13_weight_scale_2, experts._l1_alpha_ckpt)
+    if not staged:
+        quantize_slice(xk, symm_buffer.x, symm_buffer.x_sf, symm_buffer.x_scales, slice_idx,
+                       experts.x_static_scale or 1.0, experts.w2_weight_scale_2, experts._l2_alpha,
+                       experts.w2_input_scale, experts.w13_weight_scale_2, experts._l1_alpha_ckpt)
     kwargs = dict(experts._kernel_kwargs)
     kwargs.update(l1_alpha=experts._l1_alpha_ckpt, l2_alpha=experts._l2_alpha, l2_activation_scale=1.0,
                   use_x_scales=False)

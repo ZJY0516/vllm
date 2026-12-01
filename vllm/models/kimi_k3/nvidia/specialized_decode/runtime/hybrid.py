@@ -204,6 +204,12 @@ _FOLD_NTILE = int(os.environ.get("VLLM_K31_HYB_FOLD_NTILE", "32") or 32)
 # returned sums instead). Summing the tp partials with an all-reduce is a slow
 # fallback kept for correctness.
 _FOLD_TAGS = os.environ.get("VLLM_K31_HYB_FOLD_TAGS", "1") == "1"
+# K31_PX=1: fold launches skip the pre-stream pre-dispatch; fold_forward pre-dispatches and stages them
+# with one kernel on the main stream after the latent down projection (k31_fold)
+_PX = os.environ.get("K31_PX", "0") == "1"
+# K31_PX=2: the routing part of that kernel on the pre stream right after top-k, the staging part on the down
+# projection's stream right after it (fold launches); fold_forward neither pre-dispatches nor stages
+_PXS = os.environ.get("K31_PX", "0") == "2"
 _FOLD_LOGGED: list[bool] = []
 _DOWN = []
 
@@ -571,7 +577,8 @@ class TpSharedMoe:
             scoring_func=moe.moe_router_activation_func,
             routed_scaling_factor=moe.routed_scaling_factor,
         )
-        if self.m1:
+        split = False
+        if self.m1 and not (_PX and x is not None):
             ev_t, ev_p = self.pre_events
             ev_t.record(torch.cuda.current_stream())
             pre = _pre_stream()
@@ -582,15 +589,22 @@ class TpSharedMoe:
                 if x is None:
                     moe.experts.k31_predispatch(weights, ids)
                 else:
-                    moe.experts.k31_predispatch(weights, ids, fold=True)
+                    split = _PXS and moe.experts.k31_px_split_route(weights, ids, x.shape[0], self.fold.part)
+                    if not split:
+                        moe.experts.k31_predispatch(weights, ids, fold=True)
                 ev_p.record(pre)
             moe.experts._k31_pre_event = ev_p
         if down is not None:
+            if split:
+                with torch.cuda.stream(down):
+                    moe.experts.k31_px_split_stage(routed)
             torch.cuda.current_stream().wait_stream(down)
             return routed, weights, ids
         if x is not None:
             routed = self._routed(xs, x)
             self._down(x, routed, True)
+            if split:
+                moe.experts.k31_px_split_stage(routed)
             return routed, weights, ids
         routed = torch.empty(s, moe.routed_expert_down_proj.weight.shape[0], device=xs.device, dtype=xs.dtype)
         self.sk_down.run(xs, routed)
