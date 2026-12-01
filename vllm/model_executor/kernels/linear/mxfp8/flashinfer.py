@@ -255,19 +255,25 @@ _K31_TACTICS = {
 # a cold-weight sweep of every valid tactic on GB300 (output bitwise equal to the default tactic at every swept row).
 # {(N, K): [(min rows, max rows, tactic), ...]}; rows outside every range keep the default.
 _K31_TACTICS_HYB = {
-    (1536, 7168): [(96, 288, ((256, 64), (2, 1), True, False, 1))],  # TP8 shared gate_up slice
+    # TP8 shared gate_up slice
+    (1536, 7168): [(33, 288, ((256, 64), (2, 1), True, False, 1))],
     # KDA in_proj TP8 (6144 + f_a 128 + beta 12, padded by the model to 6288).
     # The (1, 4) cluster tactic is valid only up to 126 rows; every group row
-    # count (multiples of 6, 96-288) swept with cold weights, each pick bitwise
-    # equal to the default tactic.
-    (6288, 7168): [(96, 126, ((128, 64), (1, 4), False, True, 1)),
+    # count (multiples of 6, 18-288) swept with cold weights, each pick bitwise
+    # equal to the default tactic. Up to 32 rows the narrow swapped tiles apply.
+    (6288, 7168): [(18, 32, ((128, 16), (1, 1), True, False, 1)),
+                   (33, 126, ((128, 64), (1, 4), False, True, 1)),
                    (127, 192, ((256, 64), (2, 1), True, False, 1)),
                    (193, 252, ((256, 128), (2, 4), False, True, 1)),
                    (253, 288, ((256, 128), (2, 1), True, False, 1))],
-    (7168, 1536): [(96, 126, ((128, 64), (1, 1), False, False, 1)),  # KDA o_proj TP8
+    (7168, 1536): [(33, 60, ((128, 64), (1, 1), True, False, 1)),  # KDA o_proj TP8
+                   (61, 84, ((128, 64), (2, 1), True, False, 1)),
+                   (85, 126, ((128, 64), (1, 1), False, False, 1)),
                    (127, 252, ((256, 128), (2, 1), False, False, 1)),
                    (253, 288, ((256, 64), (4, 1), True, False, 1))],
-    (7168, 768): [(96, 120, ((128, 64), (1, 1), False, False, 1)),  # TP8 shared down slice
+    # TP8 shared down slice
+    (7168, 768): [(33, 95, ((128, 64), (1, 1), True, False, 1)),
+                  (96, 120, ((128, 64), (1, 1), False, False, 1)),
                   (241, 288, ((128, 64), (1, 1), True, False, 1))],
 }
 _k31_cache: dict = {}
