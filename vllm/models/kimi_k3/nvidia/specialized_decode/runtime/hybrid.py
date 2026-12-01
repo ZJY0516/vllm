@@ -28,6 +28,7 @@ BF16 all-reduces); only the attention's summation order differs.
 """
 
 import os
+from types import SimpleNamespace
 from typing import Any
 
 from vllm.distributed import tensor_model_parallel_all_reduce as all_reduce
@@ -191,6 +192,19 @@ _PRE = []
 #                           beside the top-k -> pre-dispatch chain instead of after it
 _NOPAD = os.environ.get("VLLM_K31_HYB_NOPAD", "0") == "1"
 _DSTREAM = os.environ.get("VLLM_K31_HYB_DSTREAM", "0") not in ("", "0")
+# VLLM_K31_HYB_FOLD=1 (default off): fold the replicated latent down/up projections
+# over the TP group (runtime/fold.py); needs a MegaMoE with the folded dispatch and
+# combine (`experts.k31_fold_enabled` / `k31_fold_forward`).
+_FOLD = os.environ.get("VLLM_K31_HYB_FOLD", "0") == "1"
+# Token tile of the folded down projection's split-K kernel (more tiles = more CTAs
+# over the 448-row weight slice; the per-element K order does not depend on it).
+_FOLD_NTILE = int(os.environ.get("VLLM_K31_HYB_FOLD_NTILE", "32") or 32)
+# The folded RMSNorm reads MegaMoE's tagged row sums of squares directly when the
+# experts expose them (`experts.k31_fold_sumsq_tags`; VLLM_K31_HYB_FOLD_TAGS=0 uses the
+# returned sums instead). Summing the tp partials with an all-reduce is a slow
+# fallback kept for correctness.
+_FOLD_TAGS = os.environ.get("VLLM_K31_HYB_FOLD_TAGS", "1") == "1"
+_FOLD_LOGGED: list[bool] = []
 _DOWN = []
 
 
@@ -399,6 +413,69 @@ class TpSharedMoe:
             import torch
 
             self.pre_events = [torch.cuda.Event() for _ in range(2)]
+        self.fold = self._fold_init(shards) if _FOLD else None
+
+    def _fold_init(self, shards):
+        """This rank's latent slice views and split-K slice kernel for the folded
+        path (one tactic per group size), or None when a piece is missing."""
+        import torch
+
+        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+        from ..cutedsl.gemm.projection import PreparedProjection
+
+        moe, tp = self.moe, self.tp
+        enabled = getattr(moe.experts, "k31_fold_enabled", None)
+        down, norm = moe.routed_expert_down_proj, moe.routed_expert_norm
+        up = moe.routed_expert_up_proj
+        latent = down.weight.shape[0]
+        part = latent // tp
+        if not (
+            self.sk_down is not None
+            and enabled is not None
+            and enabled(tp)
+            and norm is not None
+            and isinstance(up.quant_method, UnquantizedLinearMethod)
+            and up.weight.dtype == torch.bfloat16
+            and latent % tp == 0
+            and part % 64 == 0
+        ):
+            print("VLLM_K31_HYB_FOLD: folded path unavailable, stock", flush=True)
+            return None
+        sizes = sorted({tp * s for s in shards if s > 0})
+        lo, hi = self.rank * part, (self.rank + 1) * part
+        # The own-row down projection's split (2) and 64-row weight tiles, so each
+        # output element sums the same K halves in the same order (bitwise equal).
+        policies = {}
+        for g in sizes:
+            n = min(_FOLD_NTILE, 128, 1 << max(3, (g - 1).bit_length()))
+            policies[g] = (64, n, 2, min(8, (200 * 1024) // ((64 + n) * 256)))
+        tags = getattr(moe.experts, "k31_fold_sumsq_tags", None)
+        sumsq_ok = getattr(moe.experts, "k31_fold_sumsq_ok", None)
+        fold = SimpleNamespace(
+            tags=tags() if _FOLD_TAGS and tags is not None else None,
+            part=part,
+            hidden=latent,
+            eps=norm.variance_epsilon,
+            gamma=norm.weight[lo:hi],
+            up=up.weight[:, lo:hi],
+            down=PreparedProjection(down.weight[lo:hi], policies).prepare(),
+            # Without the kernel's row sums the fold is slower than the replicated
+            # path (the tp all-reduce of the partials), so such chunks stay stock.
+            chunks={
+                g // tp
+                for g in sizes
+                if enabled(tp, g // tp) and (sumsq_ok is None or sumsq_ok(g // tp))
+            },
+        )
+        if not _FOLD_LOGGED:
+            _FOLD_LOGGED.append(True)
+            print(
+                f"VLLM_K31_HYB_FOLD on: rank {self.rank}, folded chunks "
+                f"{sorted(fold.chunks)}, tags {fold.tags is not None}",
+                flush=True,
+            )
+        return fold
 
     def run(self, x, padded=None):
         import torch
@@ -441,19 +518,33 @@ class TpSharedMoe:
             # pack_front): serve this layer with the stock pair from now on.
             print("K31_HYB_TPMOE_SK weights moved; stock router/down", flush=True)
             self.sk_router = self.sk_down = None
+        fold = False
         if self.sk_down is not None and chunk in self.sk_down.kernels:
-            routed, weights, ids = self.front(xs)
+            fold = self.fold is not None and chunk in self.fold.chunks
+            routed, weights, ids = self.front(xs, x if fold else None)
         else:
             routed, weights, ids = moe._maybe_overlap_router_and_down_proj(xs)
-        latent = moe.experts(routed, weights, ids)
+        if fold:
+            assert self.fold is not None
+            want = "tags" if self.fold.tags is not None else True
+            latent, sumsq = moe.experts.k31_fold_forward(
+                routed, weights, ids, tp, want_sumsq=want
+            )
+        else:
+            latent = moe.experts(routed, weights, ids)
         if side is not None:
             torch.cuda.current_stream().wait_stream(side)
-        moe.routed_output_transform(latent, residual=out[own])
+        if fold:
+            self._back_fold(latent, sumsq, out)
+        else:
+            moe.routed_output_transform(latent, residual=out[own])
         return all_reduce(out)[:rows]
 
-    def front(self, xs):
+    def front(self, xs, x=None):
         """Router logits (FP32) + stock grouped top-k, then the latent down
-        projection, for this rank's rows on the split-K core."""
+        projection, for this rank's rows on the split-K core. Folded (`x` = all
+        group rows), the down projection is this rank's latent column slice of
+        every group row."""
         import torch
 
         from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
@@ -463,12 +554,12 @@ class TpSharedMoe:
         moe, s = self.moe, xs.shape[0]
         down = None
         if _DSTREAM:
-            routed = xs.new_empty(s, moe.routed_expert_down_proj.weight.shape[0])
+            routed = self._routed(xs, x)
         logits = torch.empty(s, moe.gate.weight.shape[0], device=xs.device, dtype=torch.float32)
         self.sk_router.run(xs, logits)
         if _DSTREAM:
             # The down projection needs only xs: overlap it with top-k and pre-dispatch.
-            down = self._fork_down(xs, routed)
+            down = self._fork_down(xs if x is None else x, routed, x is not None)
         weights, ids = fused_grouped_topk(
             hidden_states=xs,
             gating_output=logits,
@@ -488,24 +579,62 @@ class TpSharedMoe:
                 pre.wait_event(ev_t)
                 weights.record_stream(pre)
                 ids.record_stream(pre)
-                moe.experts.k31_predispatch(weights, ids)
+                if x is None:
+                    moe.experts.k31_predispatch(weights, ids)
+                else:
+                    moe.experts.k31_predispatch(weights, ids, fold=True)
                 ev_p.record(pre)
             moe.experts._k31_pre_event = ev_p
         if down is not None:
             torch.cuda.current_stream().wait_stream(down)
             return routed, weights, ids
+        if x is not None:
+            routed = self._routed(xs, x)
+            self._down(x, routed, True)
+            return routed, weights, ids
         routed = torch.empty(s, moe.routed_expert_down_proj.weight.shape[0], device=xs.device, dtype=xs.dtype)
         self.sk_down.run(xs, routed)
         return routed, weights, ids
 
-    def _fork_down(self, xs, routed):
+    def _routed(self, xs, x):
+        if x is None:
+            latent = self.moe.routed_expert_down_proj.weight.shape[0]
+            return xs.new_empty(xs.shape[0], latent)
+        assert self.fold is not None
+        return x.new_empty(x.shape[0], self.fold.part)
+
+    def _down(self, src, routed, fold):
+        if not fold:
+            self.sk_down.run(src, routed)
+            return
+        assert self.fold is not None
+        self.fold.down.run(src, routed)
+
+    def _fork_down(self, src, routed, fold=False):
         import torch
 
         down = _down_stream()
         down.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(down):
-            self.sk_down.run(xs, routed)
+            self._down(src, routed, fold)
         return down
+
+    def _back_fold(self, y, sumsq, out):
+        """This rank's slice of the combined latent [G, P] -> RMSNorm with the
+        group's row sums of squares -> K-slice up-projection partial accumulated
+        into the shared partial `out` [G, hidden] (summed by the TP all-reduce)."""
+        from .fold import norm_slice, norm_slice_tags, partial_sumsq
+
+        f = self.fold
+        assert f is not None
+        if f.tags is not None:
+            words, epoch = f.tags
+            norm = norm_slice_tags(y, words, epoch, f.gamma, f.eps, f.hidden, self.tp)
+        else:
+            if sumsq is None:
+                sumsq = all_reduce(partial_sumsq(y))
+            norm = norm_slice(y, sumsq, f.gamma, f.eps, f.hidden)
+        out.addmm_(norm, f.up.t())
 
     def shared(self, x, out=None):
         import torch
