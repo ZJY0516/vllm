@@ -42,6 +42,12 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 
+# Pre-dispatch route stage (opt-in K31_M1C=1, with K31_M1=1): the route stage of the input staging (EPLB map and
+# load record included) inside the early dispatch kernel
+_K31_M1C = os.environ.get("K31_M1C", "0") == "1"
+from vllm.model_executor.layers.fused_moe.prepare_megamoe import _eplb_kernel_args  # noqa: E402
+_K31_M1C_LOGGED = []
+
 logger = init_logger(__name__)
 
 
@@ -985,6 +991,14 @@ class DeepGemmMegaMoEExperts(nn.Module):
             if is_padding is not None:
                 is_padding = is_padding[:num_tokens]
         symm_buffer = self.get_symm_buffer()
+        if (_K31_M1C and k31_predispatch.predispatch_route(
+                symm_buffer, topk_ids, topk_weights, is_padding, num_tokens,
+                eplb_args=_eplb_kernel_args(self.eplb_state))):
+            if not _K31_M1C_LOGGED:
+                _K31_M1C_LOGGED.append(True)
+                print(f"K31 M1d route stage in the early dispatch kernel: ids {topk_ids.dtype}, "
+                      f"padding {is_padding is not None}, eplb {self.eplb_state is not None}", flush=True)
+            return
         prepare_megamoe_nvfp4_inputs(
             None,
             topk_weights,
