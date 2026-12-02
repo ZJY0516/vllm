@@ -5,14 +5,26 @@
 import os
 
 
+def low_latency(name, on="1", off="0"):
+    """The value of the lever variable `name`: as set, else `on` with
+    VLLM_KIMI_K3_LOW_LATENCY_DECODE (TP8 x DCP8 decode of a few requests per
+    engine), else `off`."""
+    import vllm.envs as envs
+
+    return os.environ.get(name, on if envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE else off)
+
+
 def _remap_rows():
-    """K31_S30K=<q> (verify rows per request, e.g. 6 for k = 5, 7 for k = 6): the
-    rows of q-token verify batches up to 64 that no k = 4 batch has (multiples of q,
-    not of 5). Every batch table gives such a row the entry of the nearest multiple
-    of 5 (its k = 4 neighbour), or none when that row has none. Rows that are
-    multiples of 5 keep their entries. Default off (no remapped rows)."""
+    """VLLM_KIMI_K3_VERIFY_ROWS=<q> (K31_S30K overrides it; verify rows per request,
+    e.g. 6 for k = 5, 7 for k = 6): the rows of q-token verify batches up to 64 that
+    no k = 4 batch has (multiples of q, not of 5). Every batch table gives such a row
+    the entry of the nearest multiple of 5 (its k = 4 neighbour), or none when that
+    row has none. Rows that are multiples of 5 keep their entries. Default off (no
+    remapped rows)."""
     try:
-        q = int(os.environ.get("K31_S30K", "0") or 0)
+        import vllm.envs as envs
+
+        q = int(os.environ.get("K31_S30K") or envs.VLLM_KIMI_K3_VERIFY_ROWS or 0)
     except ValueError:
         return ()
     if q <= 1 or q == 5:

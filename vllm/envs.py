@@ -221,6 +221,8 @@ if TYPE_CHECKING:
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
+    VLLM_KIMI_K3_LOW_LATENCY_DECODE: bool = False
+    VLLM_KIMI_K3_VERIFY_ROWS: int = 0
     VLLM_KIMI_K3_FRONT_SITU_GEMM: bool = False
     VLLM_KIMI_K3_FLASHINFER_FP32_KDA_PREFILL: bool = False
     VLLM_KIMI_K3_FLASHINFER_KDA_PERSISTENT: bool = True
@@ -1762,6 +1764,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (EpMoeLayer) up to its FRONT_MAX tokens per rank.
     "VLLM_KIMI_K3_HYBRID_EP_MOE": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_HYBRID_EP_MOE", "0"))
+    ),
+    # Kimi K3 TP8 x DCP8 decode instances that serve a few requests each (P/D
+    # decode at 1-11 requests per engine, 5-55 verify rows): turn on the measured
+    # low-latency entries of the specialized decode step (DSA attention chain,
+    # KDA, o_proj, MoE front/experts/tail, next-layer prefetch, logits gather),
+    # the drafter's fused linears and all-reduce + RMSNorm, and the one-launch
+    # next-step preparation of the GPU model runner. Each entry keeps its own
+    # eligibility checks; other TP/DCP sizes and row counts are unchanged.
+    "VLLM_KIMI_K3_LOW_LATENCY_DECODE": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_LOW_LATENCY_DECODE", "0"))
+    ),
+    # Kimi K3 specialized decode: verify rows per request (1 + speculative
+    # tokens) when it is not 5. The per-batch policy tables are indexed by
+    # multiples of 5 rows; rows that only q-token steps have take the entry of
+    # the nearest multiple of 5. 0 (default): no remapped rows.
+    "VLLM_KIMI_K3_VERIFY_ROWS": lambda: int(
+        os.getenv("VLLM_KIMI_K3_VERIFY_ROWS", "0")
     ),
     # Kimi K3 MegaMoE layers, prefill-sized batches: compute the shared expert's
     # gate_up GEMM with its SiTU-and-mul epilogue and the latent down projection

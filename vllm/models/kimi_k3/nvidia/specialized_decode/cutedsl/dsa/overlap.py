@@ -116,8 +116,10 @@ WIDE_MODES = ("serial", "fork")
 QUERY_AFTER_FRONT = {16: "6-8:1", 8: "5-15:1"}
 # K31_S20QAF=1: DCP8 verify batches of 16-20 rows (four requests at k = 4) also fork
 # their MlaQuery after IndexFront. Only the launch order changes, not what any kernel
-# computes. Default on in the hybrid decode (VLLM_KIMI_K3_HYBRID_EP_MOE), else off.
-if os.environ.get("K31_S20QAF", "1" if envs.VLLM_KIMI_K3_HYBRID_EP_MOE else "0") == "1":
+# computes. Default on in the hybrid decode (VLLM_KIMI_K3_HYBRID_EP_MOE) and with
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+_QAF_ON = envs.VLLM_KIMI_K3_HYBRID_EP_MOE or envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
+if os.environ.get("K31_S20QAF", "1" if _QAF_ON else "0") == "1":
     QUERY_AFTER_FRONT[8] = "5-20:1"
 
 

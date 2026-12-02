@@ -12,7 +12,7 @@ import torch
 from cutlass.cute.runtime import make_fake_stream
 
 from ..common.host import fake, layout, stream, to_cute
-from ..common.policy import batch_table
+from ..common.policy import batch_table, low_latency
 from . import fused_ws, specialized
 from .fused import KdaFused
 from .fused_ws import KdaFusedWS
@@ -42,8 +42,9 @@ SPEC_SCHEDULE = {
 # K31_S23KS=1: TP8 verify steps of four and five requests take four-CTA clusters at
 # two CTAs per SM (the same bits: only the CTA split of a head's state rows changes);
 # measured faster in A/B (chain bench: input projection -> core -> o-projection and
-# all-reduce). Default off; other shapes keep the table above.
-if os.environ.get("K31_S23KS") == "1":
+# all-reduce). Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off; other shapes
+# keep the table above.
+if low_latency("K31_S23KS") == "1":
     SPEC_SCHEDULE[12] = (
         "1:1.8.2.8,2-3:1.8.3.8,4-5:1.8.2.4,6-9:1.8.3.4,10-12:1.8.2.2,13-16:1.8.3.2"
     )
@@ -142,9 +143,12 @@ def split_workspace(device, items, nbytes):
 # once and the convolution windows split over the output owners) or the chunkwise
 # form KdaSplitChunk (2). K31_KDA8_TABLE ("heads:requests;...", e.g. "12:1-3;6:1")
 # overrides the table; KDA8_LEAN (heads -> request counts) adds the lean prologue
-# (same bits) to KdaSplitB.
+# (same bits) to KdaSplitB. With VLLM_KIMI_K3_LOW_LATENCY_DECODE: KdaSplitB by default,
+# for one to eight requests at 12 heads per rank (TP8), lean for all of them.
 KDA8_TABLE = "12:1-3;6:1"
 KDA8_LEAN = "12:1-3"
+KDA8_TABLE_LOW_LATENCY = "12:1-8;6:1"
+KDA8_LEAN_LOW_LATENCY = "12:1-8"
 
 
 def kda8_listed(spec, heads, requests):
@@ -156,10 +160,10 @@ def kda8_listed(spec, heads, requests):
 
 
 def kda8_mode(heads, requests, tokens, record):
-    mode = os.environ.get("K31_KDA8", "0")
+    mode = low_latency("K31_KDA8")
     if mode not in ("1", "2") or not record or tokens < 2:
         return 0
-    spec = os.environ.get("K31_KDA8_TABLE", KDA8_TABLE)
+    spec = low_latency("K31_KDA8_TABLE", KDA8_TABLE_LOW_LATENCY, KDA8_TABLE)
     return int(mode) if kda8_listed(spec, heads, requests) else 0
 
 
@@ -265,7 +269,7 @@ def core(specs, heads, gate_mode, has_bias, device, tokens, record, fused=False)
         if mode8 == 2 and plain.passes == 1 and gate_mode != 2:  # one row per group
             return KdaSplitChunk(heads, requests, gate_mode, has_bias, schedule, tokens)
         if mode8 == 1:
-            lean = os.environ.get("K31_KDA8_LEAN", KDA8_LEAN)
+            lean = low_latency("K31_KDA8_LEAN", KDA8_LEAN_LOW_LATENCY, KDA8_LEAN)
             if kda8_listed(lean, heads, requests):
                 schedule = (*schedule, 0, 0, 0)[:5] + (1,)
             return KdaSplitB(heads, requests, gate_mode, has_bias, schedule, tokens)

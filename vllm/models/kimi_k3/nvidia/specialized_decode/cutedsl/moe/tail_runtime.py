@@ -22,7 +22,7 @@ from cutlass.cute.runtime import make_fake_stream
 from vllm.logger import init_logger
 
 from ..common.host import fake, prepare_shared_carveout, stream, tensor_maps, to_cute
-from ..common.policy import STEP_CAP, W112, batch_table
+from ..common.policy import STEP_CAP, W112, batch_table, low_latency
 from ..common.twoshot import TwoShot
 from ..oproj.prepared import OprojMailbox
 from .tail import MoeTail, WaveMoeTail, WaveMoeTailExact, WaveMoeTailLate
@@ -73,20 +73,22 @@ PUB8_POLL_NS = 0 if _on("K31_PUB8_POLL0") else None
 PUB8_RS_WARP = _on("K31_PUB8_RSWARP")
 if _on("K31_PUB8_EARLY"):
     EARLY[16] += ",5-8:1"
-# TP8 WaveMoeTail options (all default off; none changes what is loaded, summed or
-# stored, so the output bits are the same). K31_T8T=1: past one group (9-16 rows,
-# two or three requests at k = 4), every CTA polls its slice of each token from the
-# sources itself instead of reading latent rows another cluster reduced
-# (WaveMoeTail.direct). K31_T8T_POLL0=1: the published tails' polls (5-16 rows)
-# retry without sleeping. K31_T8T_VOTE=1: the published tails' polls (5-16 rows) run
-# on whole warps, each retry pass reloading every source, and a warp vote ends them.
-T8T = {8: "9-16:1" if _on("K31_T8T") else ""}
-T8T_POLL0 = {8: "5-16:1" if _on("K31_T8T_POLL0") else ""}
-T8T_VOTE = {8: "5-16:1" if _on("K31_T8T_VOTE") else ""}
+# TP8 WaveMoeTail options (default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off;
+# none changes what is loaded, summed or stored, so the output bits are the same).
+# K31_T8T=1: past one group (9-16 rows, two or three requests at k = 4), every CTA polls
+# its slice of each token from the sources itself instead of reading latent rows another
+# cluster reduced (WaveMoeTail.direct). K31_T8T_POLL0=1: the published tails' polls
+# (5-16 rows) retry without sleeping. K31_T8T_VOTE=1: the published tails' polls (5-16
+# rows) run on whole warps, each retry pass reloading every source, and a warp vote ends
+# them.
+_ll = lambda name: low_latency(name) == "1"
+T8T = {8: "9-16:1" if _ll("K31_T8T") else ""}
+T8T_POLL0 = {8: "5-16:1" if _ll("K31_T8T_POLL0") else ""}
+T8T_VOTE = {8: "5-16:1" if _ll("K31_T8T_VOTE") else ""}
 # K31_S21T8T=1: the POLL0 and VOTE entries above (when on) reach 32 rows (three or
 # four groups at k = 4); K31_S21T8D=1: the T8T entry (when on) too. Same code paths,
-# wider tables.
-if _on("K31_S21T8T"):
+# wider tables. K31_S21T8T: default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE.
+if _ll("K31_S21T8T"):
     for _table in (T8T_POLL0, T8T_VOTE):
         if _table[8]:
             _table[8] = "5-32:1"
@@ -94,10 +96,11 @@ if _on("K31_S21T8D") and T8T[8]:
     T8T[8] = "9-32:1"
 
 
-# K31_S23DR=1: TP8 published tcgen05 tails of 17-40 rows start the up projection
-# before the RMS exchange completes and scale each output line by its token's inverse
-# RMS (WaveMoeTail.late; not the same bits as normalize-first). Default off.
-LATE = {8: "17-40:1"} if _on("K31_S23DR") else {}
+# K31_S23DR=1: TP8 published tcgen05 tails of 17-40 rows start the up projection before
+# the RMS exchange completes and scale each output line by its token's inverse RMS
+# (WaveMoeTail.late; not the same bits as normalize-first). Default on with
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+LATE = {8: "17-40:1"} if _ll("K31_S23DR") else {}
 
 
 def late(tp, batch):

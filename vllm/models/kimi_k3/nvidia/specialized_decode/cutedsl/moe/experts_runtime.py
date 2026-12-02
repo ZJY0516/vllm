@@ -16,7 +16,7 @@ import torch
 from cutlass.cute.runtime import make_fake_stream
 
 from ..common.host import check_residency, fake, stream, tensor_maps, to_cute
-from ..common.policy import STEP_CAP, W112, batch_table
+from ..common.policy import STEP_CAP, W112, batch_table, low_latency
 from .experts import (
     LIST_WORDS,
     PREFETCH_ROWS,
@@ -106,19 +106,20 @@ def tables(spec, default):
 
 
 # K31_EXP8: batches whose experts run the claimed work list (`ExpertsKernel.claimed`:
-# FC2 tile pairs (TP16: tiles) per claim; bit-identical outputs); "1" = CLAIMED, the
-# TP8 verify batches of two and three requests at k = 4 (measured faster in A/B:
-# exp8 1-GPU bench and 8-rank layer chain). Opt-in; default off.
-# K31_EXP8_GRID: their launch grids (default: the static engine's grid, whose split
+# FC2 tile pairs (TP16: tiles) per claim; bit-identical outputs); "1" = CLAIMED, the TP8
+# verify batches of two and three requests at k = 4 (measured faster in A/B: exp8 1-GPU
+# bench and 8-rank layer chain). Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else
+# off. K31_EXP8_GRID: their launch grids (default: the static engine's grid, whose split
 # cuts the FC1 tiles either way).
 CLAIMED = "8=10:1,15:2"
-EXP8 = tables(os.environ.get("K31_EXP8", ""), CLAIMED)
+EXP8 = tables(low_latency("K31_EXP8", "1", ""), CLAIMED)
 EXP8_GRID = tables(os.environ.get("K31_EXP8_GRID", ""), "")
 # K31_EXP8W: more claimed batches, added to K31_EXP8's tables ("1" = CLAIMED_WIDE, the
 # TP8 verify batches of four to nine requests at k = 4, measured faster in A/B: exp8
-# 1-GPU bench and 8-rank layer chain). Opt-in; default off.
+# 1-GPU bench and 8-rank layer chain). Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE,
+# else off.
 CLAIMED_WIDE = "8=20:1,25:2,30:1,35:2,40:2,45:2"
-for _tp, _table in tables(os.environ.get("K31_EXP8W", ""), CLAIMED_WIDE).items():
+for _tp, _table in tables(low_latency("K31_EXP8W", "1", ""), CLAIMED_WIDE).items():
     EXP8[_tp].update(_table)
 # Claimed grouped batches release the experts at the routing kernel's entry
 # (front.EARLY_ROUTE; here the standalone plan writer's), so their launch and the

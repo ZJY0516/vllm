@@ -398,8 +398,26 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
 # --------------------------------------------------------------------------------
 
 
+# Drafter levers on by default with VLLM_KIMI_K3_LOW_LATENCY_DECODE (setting the
+# variable still wins): the fused context projection and Markov sampling, the decode
+# GEMM, the all-reduce + RMSNorm, the gate_up + SiLU-and-mul epilogue (bit-identical)
+# and the one-launch attention block (same math, the attention splits merged in another
+# order; GSM8K at TP8 x DCP8, k = 5: 97.80% vs 97.88%). K31_DRF_NORM stays opt-in.
+_S31_LOW_LATENCY = (
+    "K31_S31FC",
+    "K31_S31MK",
+    "K31_S31DG",
+    "K31_S31AR",
+    "K31_DRF_ACT",
+    "K31_DRF_ATTN",
+)
+
+
 def _s31_on(name: str) -> bool:
-    return os.environ.get(name, "0") not in ("", "0")
+    import vllm.envs as envs
+
+    on = name in _S31_LOW_LATENCY and envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
+    return os.environ.get(name, "1" if on else "0") not in ("", "0")
 
 
 def _s31_init(model: "Qwen3DSparkForCausalLM", prefix: str) -> None:

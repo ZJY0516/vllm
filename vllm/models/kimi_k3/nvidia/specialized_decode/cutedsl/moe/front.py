@@ -15,7 +15,7 @@ from cutlass.cute.runtime import make_fake_stream
 
 from ..common.host import fake, stream, to_cute
 from ..common.mailbox import poll, rearm
-from ..common.policy import STEP_CAP, W112, batch_table
+from ..common.policy import STEP_CAP, W112, batch_table, low_latency
 from ..common.primitives import (
     alloc,
     asm,
@@ -375,8 +375,8 @@ SPLITS = {
 # experts whenever they take less, and the tail, launched after the side stream's last
 # kernel, starts only then (2-node TP8 + DCP8 131K profile windows: 34-54% of layers).
 # SharedDown computes each 64-row tile whole on one CTA, so the SM count does not
-# change its output.
-if os.environ.get("K31_T8T_SD15") == "1":
+# change its output. Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+if low_latency("K31_T8T_SD15") == "1":
     SPLITS[8] = (SPLITS[8][0], SPLITS[8][1].replace("13-16:6", "13-16:12"))
 # Split-K shared-expert batches whose routing kernel releases the persistent experts
 # at entry (``RouteSitu.early``): their launch and prologue (mbarriers, tensor maps,

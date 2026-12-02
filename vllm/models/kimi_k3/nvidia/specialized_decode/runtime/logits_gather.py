@@ -22,7 +22,7 @@ import torch
 
 from vllm.logger import init_logger
 
-from ..cutedsl.common.policy import batch_table
+from ..cutedsl.common.policy import batch_table, low_latency
 
 logger = init_logger(__name__)
 
@@ -36,7 +36,8 @@ HEAD_GATHER = {(16, 16): "1-8:1"}
 HEAD_GATHER_ENV = "K31_T8M"
 HEAD_GATHER_OPT = {(8, 8): "1-16:1"}
 # With K31_T8M=1, K31_S21T8M=1 extends that entry to 32 rows (four to six requests),
-# and with K31_S21W40=1 to 40 rows (eight requests).
+# and with K31_S21W40=1 to 40 rows (eight requests). All three default on with
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
 HEAD_GATHER_WIDE_ENV = "K31_S21T8M"
 HEAD_GATHER_WIDE = {(8, 8): "1-32:1"}
 HEAD_GATHER_WIDE40 = {(8, 8): "1-40:1"}
@@ -44,13 +45,11 @@ HEAD_GATHER_WIDE40 = {(8, 8): "1-40:1"}
 
 def head_gather_rows(tp, dcp):
     """The HEAD_GATHER spec of this (TP, DCP) pair (with the optional entries)."""
-    import os
-
     table = dict(HEAD_GATHER)
-    if os.environ.get(HEAD_GATHER_ENV, "0") == "1":
+    if low_latency(HEAD_GATHER_ENV) == "1":
         table.update(HEAD_GATHER_OPT)
-        if os.environ.get(HEAD_GATHER_WIDE_ENV, "0") == "1":
-            wide40 = os.environ.get("K31_S21W40", "0") == "1"
+        if low_latency(HEAD_GATHER_WIDE_ENV) == "1":
+            wide40 = low_latency("K31_S21W40") == "1"
             table.update(HEAD_GATHER_WIDE40 if wide40 else HEAD_GATHER_WIDE)
     return table.get((tp, dcp), "")
 

@@ -65,7 +65,7 @@ from vllm.v1.attention.ops.dcp_topk_merge import (
 )
 
 from ..common.host import dynamic_fake, dynamic_view, stream
-from ..common.policy import batch_table
+from ..common.policy import batch_table, low_latency
 from ..common.primitives import asm, load_words, smem_words, store_words
 
 TB = 512  # the merge's threads (the #63 select's, kernels._TB_SIZE)
@@ -97,12 +97,12 @@ TABLE_CAP = 1024  # block-table columns staged in shared memory
 # words (bit for bit). DCP16: set by a 16-rank decode-step A/B.
 MERGE_SETTLE_ALL = {16: "1-8:1"}
 MERGE_SETTLE_ALL_ON = os.environ.get("VLLM_KIMI_K3_DSA_MERGE_SETTLE_ALL", "1") != "0"
-# K31_S22DG=1: the "digits" round 1 (with the re-poll of all pairs) also where the
-# DCP world is half the CTA's warps (DCP8): warp w < W owns source rank w, the other
-# warps read this rank's own source (it lands first) and drop its keys, so they only
-# take part in the scans. The same rows, counts, saturation word and rescue (bit
-# for bit). Rows up to DIGITS_HALF_ROWS. Opt-in; default off.
-DIGITS_HALF = os.environ.get("K31_S22DG", "0") == "1"
+# K31_S22DG=1: the "digits" round 1 (with the re-poll of all pairs) also where the DCP
+# world is half the CTA's warps (DCP8): warp w < W owns source rank w, the other warps
+# read this rank's own source (it lands first) and drop its keys, so they only take part
+# in the scans. The same rows, counts, saturation word and rescue (bit for bit). Rows up
+# to DIGITS_HALF_ROWS. Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+DIGITS_HALF = low_latency("K31_S22DG") == "1"
 DIGITS_HALF_ROWS = 48
 
 

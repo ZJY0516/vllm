@@ -30,7 +30,7 @@ from cutlass.cute.runtime import make_fake_stream
 
 from ....specialized_decode.symm import multicast_rendezvous, peer_rendezvous
 from ..common.host import fake, to_cute
-from ..common.policy import batch_table
+from ..common.policy import batch_table, low_latency
 from ..common.primitives import (
     alloc,
     at,
@@ -109,25 +109,26 @@ VALUE_POLL_ALL_ON = os.environ.get("VLLM_KIMI_K3_DCP_VALUE_POLL_ALL", "1") != "0
 # core): request rows per CTA, batch tables per DCP size (absent: one CTA per (head,
 # 16 rows)). Every CTA pushes its share of this rank's rows (`push_share`: all of a
 # thread's loads in flight before its first store), then merges R rows of its head as
-# the `rows_per_cta` merge does, instead of one CTA per head merging every row after
-# its share of the push. Same stores and the same merge operations (bit for bit).
-# K31_DCPV8=1 turns it on; SPREAD_POLL_ALL: its `poll_all` (1: on). DCP8 (TP8 + DCP8,
-# 1-3 requests of 5 rows): measured faster in A/B (one-GPU DcpValue microbenchmark, 12
-# heads, 8 sources, other sources prefilled): R = 2 with poll_all ahead of R = 3, 4 and
-# of the 16-row merge at 5, 10 and 15 rows;
-# R = 1 does not fit one wave at 15 rows.
+# the `rows_per_cta` merge does, instead of one CTA per head merging every row after its
+# share of the push. Same stores and the same merge operations (bit for bit).
+# K31_DCPV8=1 turns it on (default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off);
+# SPREAD_POLL_ALL: its `poll_all` (1: on). DCP8 (TP8 + DCP8, 1-3 requests of 5 rows):
+# measured faster in A/B (one-GPU DcpValue microbenchmark, 12 heads, 8 sources, other
+# sources prefilled): R = 2 with poll_all ahead of R = 3, 4 and of the 16-row merge at
+# 5, 10 and 15 rows; R = 1 does not fit one wave at 15 rows.
 SPREAD_ROWS = {8: "5-15:2"}
 SPREAD_POLL_ALL = {8: "5-15:1"}
-SPREAD_ON = os.environ.get("K31_DCPV8", "0") == "1"
+SPREAD_ON = low_latency("K31_DCPV8") == "1"
 # The tensor-core sparse decode (dsa.attn_sparse.TcsDecode) of the pushing DSA decode,
 # batch tables per DCP size (value: CTAs per row). K31_TCS=1 turns it on for these
-# batches (every other batch and DCP size keeps its kernel), with `poll_all` in the
-# `pushed` merge after it. DCP8 (TP8 + DCP8, DSpark k = 4): 5, 10 and 15 rows (one to
-# three requests), measured faster in A/B (8-rank chain microbenchmark, attention start
-# to DcpValue end, against SparseDcpDecode + DcpValue at 5 rows and the dense decode +
-# reduction + DcpValue at 10 and 15 rows).
+# batches (default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off; every other batch
+# and DCP size keeps its kernel), with `poll_all` in the `pushed` merge after it. DCP8
+# (TP8 + DCP8, DSpark k = 4): 5, 10 and 15 rows (one to three requests), measured faster
+# in A/B (8-rank chain microbenchmark, attention start to DcpValue end, against
+# SparseDcpDecode + DcpValue at 5 rows and the dense decode + reduction + DcpValue at 10
+# and 15 rows).
 TCS_ROWS = {8: "5:4,10:4,15:4"}
-TCS_ON = os.environ.get("K31_TCS", "0") == "1"
+TCS_ON = low_latency("K31_TCS") == "1"
 # K31_TCS45=1 (with K31_TCS=1) adds these DCP8 batches of 4-8 requests (20-40 rows) to
 # TCS_ROWS, with TCS_VALUE_ROWS the `pushed` merge's request rows per CTA there (absent:
 # one CTA per (head, 16 rows)). Measured faster in A/B (8-rank chain microbenchmark,
@@ -143,12 +144,12 @@ TCS_PAIR_OWN = {8: "45:128"}
 # early trigger (TCS_EARLY_ROWS) at 5 and 10 rows only. Measured faster in A/B (8-rank
 # chain microbenchmark, attention start to DcpValue end, against the dense decode +
 # reduction + DcpValue; server profile of the attention chain for the early trigger).
-# Opt-in; default off.
-WIDE_PAIR_ON = os.environ.get("K31_S22T56", "0") == "1"
+# Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+WIDE_PAIR_ON = low_latency("K31_S22T56") == "1"
 if WIDE_PAIR_ON:
     TCS_WIDE_ROWS = {8: "20:4,25:4,30:2,35:4,40:2,45:2,50:2,55:2"}
     TCS_VALUE_ROWS = {8: "20:2,25:4,30:4,35:4,40:4,45:4"}
-TCS_WIDE_ON = TCS_ON and os.environ.get("K31_TCS45", "0") == "1"
+TCS_WIDE_ON = TCS_ON and low_latency("K31_TCS45") == "1"
 # K31_TCS45=1: at these DCP8 batches of the TcsDecode table (1: on) the `pushed` merge
 # after TcsDecode triggers its dependents before waiting on it rather than after (the
 # o-projection producer loads its weights before its PDL wait). Same operations and

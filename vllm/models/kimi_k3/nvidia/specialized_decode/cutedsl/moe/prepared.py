@@ -4,11 +4,9 @@
 """Prepared MoE provider: one model owner serializes its scratch, no tensor pointers
 are rebound at execution, and the side stream joins before the tail."""
 
-import os
-
 import torch
 
-from ..common.policy import batch_table
+from ..common.policy import batch_table, low_latency
 from .experts_runtime import scratch as expert_scratch
 from .shared import scratch as shared_scratch
 
@@ -62,8 +60,8 @@ JOIN = {8: "9-16:0", 16: ""}
 # release at the routing kernel's entry (experts_runtime.EXP8_EARLY) is not held
 # behind the shared expert's gate/up kernel. Only the launch dependency changes:
 # the tail still joins the side stream, and every kernel reads and writes the same
-# data. Opt-in; default off.
-if os.environ.get("K31_S20J") == "1":
+# data. Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+if low_latency("K31_S20J") == "1":
     JOIN[8] += ",17-32:0"
 
 

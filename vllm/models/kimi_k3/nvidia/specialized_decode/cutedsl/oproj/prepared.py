@@ -9,7 +9,6 @@ At `twoshot_batches`, given `TwoShot` buffers, the all-reduce is `common.twoshot
 each GPU receives ~2 x 14 KB per token instead of TP x 14 KB. `bind_ahead`: fused
 rows that also compute the next layer's AttnRes statistics (`consumer` ahead)."""
 
-import os
 from functools import cache
 from typing import Any
 
@@ -21,7 +20,7 @@ from cutlass.cute.runtime import make_fake_stream
 
 from ....specialized_decode.symm import multicast_rendezvous, peer_rendezvous
 from ..common.host import dynamic_fake, dynamic_view, fake, stream, to_cute
-from ..common.policy import STEP_CAP, W112, batch_table
+from ..common.policy import STEP_CAP, W112, batch_table, low_latency
 from .consumer import OprojConsumer, OprojFused
 from .producer import OprojProducer, OprojUmma
 
@@ -72,15 +71,15 @@ def twoshot_batches(tp):
 
 # K31_S20OPU=1: TP8 verify batches of 17-24 rows take the tcgen05 engine, as 25-40
 # rows do. Not bit-identical to the grouped mma.sync engine (another order of the K
-# partial sums). Opt-in; default off.
-OPU17 = os.environ.get("K31_S20OPU") == "1"
+# partial sums). Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+OPU17 = low_latency("K31_S20OPU") == "1"
 
 
 # K31_S23G4=1: TP8 consumers of 33-36 rows (seven requests at k = 4) poll with four
 # groups, summing every rank in rank order as one group does (the same bits); measured
 # faster in A/B (chain bench: input projection -> core -> o-projection and all-reduce)
-# at 35 rows, slower at 40. Default off.
-G4 = {8: "33-36:1"} if os.environ.get("K31_S23G4") == "1" else {}
+# at 35 rows, slower at 40. Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+G4 = {8: "33-36:1"} if low_latency("K31_S23G4") == "1" else {}
 
 
 def ordered_groups(batch, tp):

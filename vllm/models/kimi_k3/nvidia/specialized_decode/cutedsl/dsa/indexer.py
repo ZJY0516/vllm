@@ -60,7 +60,7 @@ from ..common.host import (
     stream,
     to_cute,
 )
-from ..common.policy import batch_table
+from ..common.policy import batch_table, low_latency
 from ..common.primitives import (
     asm,
     bits_float,
@@ -2052,22 +2052,23 @@ LOCAL_ABOVE_BITS = 10  # a scanned count: keys above the threshold (< n), then t
 LOCAL_CLUSTER = {16: "8:4", 8: "5-15:4"}
 LOCAL_SPLIT_FROM = 1024  # 8-key vectors: shorter rows select on CTA 0; tunable
 # K31_S22LC=1: the local select per DCP size and batch "rows:C.S": C CTAs per row (one
-# cluster) and the split threshold S (8-key vectors; at least LOCAL_SPLIT_FROM): rows
-# of at least S vectors split over the C CTAs, shorter ones select on CTA 0 alone, as
-# one CTA per row does. Every setting selects the same keys in the same slots. Long
-# rows (several hundred thousand tokens of context) then no longer run on one SM.
-# Measured faster in A/B (8-rank LocalTopk -> merge chain, synthetic 131K-600K and
-# mixed contexts, and real logits). Opt-in; default off.
+# cluster) and the split threshold S (8-key vectors; at least LOCAL_SPLIT_FROM): rows of
+# at least S vectors split over the C CTAs, shorter ones select on CTA 0 alone, as one
+# CTA per row does. Every setting selects the same keys in the same slots. Long rows
+# (several hundred thousand tokens of context) then no longer run on one SM. Measured
+# faster in A/B (8-rank LocalTopk -> merge chain, synthetic 131K-600K and mixed
+# contexts, and real logits). Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
 S22_LOCAL = {8: "25-35:4.2048,40:3.2048"}
-S22_LOCAL_ON = os.environ.get("K31_S22LC", "0") == "1"
+S22_LOCAL_ON = low_latency("K31_S22LC") == "1"
 if os.environ.get("K31_S22LC_TABLE"):  # the DCP8 table, for A/B runs
     S22_LOCAL = {8: os.environ["K31_S22LC_TABLE"]}
 # K31_S22SP=1 (DCP scorer, `pitch` > 0): the producer issues the first item's key tiles
-# that hold only keys from before this step (their pages, scales and block-table
-# entries are fixed for the step) ahead of the PDL wait, so they are in flight while
-# the kernel before (DsaIndex: this step's keys and query) finishes. The same tiles
-# and stages in the same order, so the same logits. Opt-in; default off.
-S22_SCORE_PREFETCH = os.environ.get("K31_S22SP", "0") == "1"
+# that hold only keys from before this step (their pages, scales and block-table entries
+# are fixed for the step) ahead of the PDL wait, so they are in flight while the kernel
+# before (DsaIndex: this step's keys and query) finishes. The same tiles and stages in
+# the same order, so the same logits. Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE,
+# else off.
+S22_SCORE_PREFETCH = low_latency("K31_S22SP") == "1"
 # K31_SCO=1 (DCP scorer on MXFP4 keys, `pitch` > 0): a tile schedule that puts the
 # step's tiles on the scorer CTAs that launch first. Each CTA computes the schedule
 # before the PDL wait (the row ends are step metadata, written before the graph

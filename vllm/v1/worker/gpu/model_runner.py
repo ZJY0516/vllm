@@ -2712,7 +2712,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 # K31_NP1_SWITCH=<file> (with either) re-reads off / on / check from that file
 # between steps. Default off: none of this runs. K31_S21N8=1 raises the cap on
 # the request count of a served step from 4 to 8 (K31_NP1_MAX_REQS still sets
-# the count) when the tensor-parallel size is at most 8.
+# the count) when the tensor-parallel size is at most 8. With
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE: K31_NP1=1, K31_S21N8=1 and K31_NP1_MAX_REQS=8
+# by default (setting a variable still wins).
 # ---------------------------------------------------------------------------
 
 
@@ -2721,7 +2723,8 @@ def _np1_env_mode() -> str | None:
 
     if os.environ.get("K31_NP1_CHECK", "0") not in ("", "0"):
         return "check"
-    if os.environ.get("K31_NP1", "0") not in ("", "0"):
+    ll = "1" if envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE else "0"
+    if os.environ.get("K31_NP1", ll) not in ("", "0"):
         return "on"
     return None
 
@@ -3200,9 +3203,10 @@ class _Np1Runner:
 
         self.env_mode = _np1_env_mode()
         self.switch = os.environ.get("K31_NP1_SWITCH") or None
-        self.wide = os.environ.get("K31_S21N8", "0") == "1"
+        ll = envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
+        self.wide = os.environ.get("K31_S21N8", "1" if ll else "0") == "1"
         self.max_reqs = min(
-            max(_env_int("K31_NP1_MAX_REQS", 3), 1), 8 if self.wide else 4
+            max(_env_int("K31_NP1_MAX_REQS", 8 if ll else 3), 1), 8 if self.wide else 4
         )
         self.neg = os.environ.get("K31_NP1_CHECK_NEG", "0") not in ("", "0")
         self.fast_launch = os.environ.get("K31_NP1_FAST_LAUNCH", "1") not in ("", "0")

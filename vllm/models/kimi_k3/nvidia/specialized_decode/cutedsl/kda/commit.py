@@ -453,10 +453,11 @@ def _flush_compiled(heads: int, window: int, history: int, arch: str, param_dtyp
 
 def merge_enabled() -> bool:
     """K31_S24FM=1: a step's deferred flushes of every KDA cache group in one launch
-    (KdaFlushF32), for the heads per rank in K31_S24FL_HEADS (default TP8's 12)."""
-    import os
+    (KdaFlushF32), for the heads per rank in K31_S24FL_HEADS (default TP8's 12).
+    Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off."""
+    from ..common.policy import low_latency
 
-    return os.environ.get("K31_S24FM") == "1"
+    return low_latency("K31_S24FM") == "1"
 
 
 def merge_heads() -> set:
