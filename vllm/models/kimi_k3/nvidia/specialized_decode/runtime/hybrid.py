@@ -206,10 +206,11 @@ _FOLD_NTILE = int(os.environ.get("VLLM_K31_HYB_FOLD_NTILE", "32") or 32)
 _FOLD_TAGS = os.environ.get("VLLM_K31_HYB_FOLD_TAGS", "1") == "1"
 # K31_PX=1: fold launches skip the pre-stream pre-dispatch; fold_forward pre-dispatches and stages them
 # with one kernel on the main stream after the latent down projection (k31_fold)
-_PX = os.environ.get("K31_PX", "0") == "1"
-# K31_PX=2: the routing part of that kernel on the pre stream right after top-k, the staging part on the down
-# projection's stream right after it (fold launches); fold_forward neither pre-dispatches nor stages
-_PXS = os.environ.get("K31_PX", "0") == "2"
+_PX = os.environ.get("K31_PX", "2") == "1"
+# K31_PX=2 (default; =0 off): the routing part of that kernel on the pre stream right after top-k, the staging
+# part on the down projection's stream right after it (fold launches); fold_forward neither pre-dispatches nor
+# stages. Launches fall back to the pre-dispatch path when the DeepGEMM header lacks the staged launch.
+_PXS = os.environ.get("K31_PX", "2") == "2"
 _FOLD_LOGGED: list[bool] = []
 _DOWN = []
 
@@ -409,7 +410,7 @@ class TpSharedMoe:
                 ).prepare()
                 self.sk_down = PreparedProjection(down, latent).prepare()
                 self.ptrs = (gate.data_ptr(), down.data_ptr())
-        # Pre-dispatch (opt-in K31_M1=1, NVFP4 MegaMoE built with pre-dispatch): routing staging and
+        # Pre-dispatch (K31_M1, on by default here; NVFP4 MegaMoE built with pre-dispatch): routing staging and
         # the MegaMoE dispatch head on a third stream right after the shard's top-k (as
         # DepMoeMx does), overlapping the latent down projection. Same math: only the slot a
         # token takes inside its expert's list changes (as any order of the kernel's atomics).

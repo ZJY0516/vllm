@@ -42,15 +42,28 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 
-# Pre-dispatch route stage (opt-in K31_M1C=1, with K31_M1=1): the route stage of the input staging (EPLB map and
+# Hybrid TP decode (VLLM_KIMI_K3_HYBRID_EP_MOE) turns pre-dispatch (K31_M1) and its route stage (K31_M1C) on by
+# default; elsewhere they are opt-in. An explicit value overrides.
+_K31_HYB_DEFAULT = "1" if envs.VLLM_KIMI_K3_HYBRID_EP_MOE else "0"
+# Pre-dispatch route stage (K31_M1C=1, with K31_M1=1): the route stage of the input staging (EPLB map and
 # load record included) inside the early dispatch kernel
-_K31_M1C = os.environ.get("K31_M1C", "0") == "1"
+_K31_M1C = os.environ.get("K31_M1C", _K31_HYB_DEFAULT) == "1"
 from vllm.model_executor.layers.fused_moe.prepare_megamoe import _eplb_kernel_args  # noqa: E402
 _K31_M1C_LOGGED = []
 # Staged fold launches (opt-in K31_PX): pre-dispatch and input staging in the early kernel (k31_predispatch.px_route)
 _K31_PX_LOGGED = []
 
 logger = init_logger(__name__)
+
+
+def _k31_situ_header() -> bool:
+    """Whether the loaded DeepGEMM has the Kimi K3 NVFP4 MegaMoE header (K31_NVFP4_SITU_HEADER=1 / =0 overrides)."""
+    env = os.environ.get("K31_NVFP4_SITU_HEADER")
+    if env is not None:
+        return env == "1"
+    from vllm.model_executor.layers.fused_moe import k31_predispatch
+
+    return k31_predispatch.header_supports_situ()
 
 
 @dataclass(frozen=True)
@@ -178,7 +191,7 @@ MEGA_MOE_NVFP4 = MegaMoEWeightFormat(
     routed=_NVFP4_WEIGHT,
     shared=(_MXFP8_WEIGHT, _BF16_WEIGHT),
     hidden_quant=kNvfp4DynamicToken,
-    # Opt-in (K31_NVFP4_SITU_HEADER=1): SiTU comes from the patched NVFP4 MegaMoE header (build option VLLM_K31_NVFP4_SITU_PATCH).
+    # SiTU comes from the patched NVFP4 MegaMoE header (build option VLLM_K31_NVFP4_SITU_PATCH, see _k31_situ_header).
     activations=frozenset({"swiglu", "situ"}),
 )
 MEGA_MOE_BF16 = MegaMoEWeightFormat(
@@ -356,26 +369,27 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self.l2_input_scale = l2_input_scale
         self._kernel_kwargs = activation.kernel_kwargs()
         if weight_format.uses_nvfp4_api and activation.name == "situ":
-            # A DeepGEMM built with VLLM_K31_NVFP4_SITU_PATCH=ON (K31_NVFP4_SITU_HEADER=1) computes SiTU (scales
-            # activation_alpha / activation_beta) in the NVFP4 MegaMoE epilogue of its 'swiglu' launch.
-            if os.environ.get("K31_NVFP4_SITU_HEADER") != "1":
+            # A DeepGEMM built with VLLM_K31_NVFP4_SITU_PATCH=ON computes SiTU (scales activation_alpha /
+            # activation_beta) in the NVFP4 MegaMoE epilogue of its 'swiglu' launch.
+            if not _k31_situ_header():
                 raise NotImplementedError(
-                    "NVFP4 MegaMoE SiTU needs the patched DeepGEMM header (K31_NVFP4_SITU_HEADER=1)."
+                    "NVFP4 MegaMoE SiTU needs the patched DeepGEMM header (VLLM_K31_NVFP4_SITU_PATCH)."
                 )
             self._kernel_kwargs.pop("activation", None)
         self.eplb_state = EplbLayerState()
         # L2 input scale of every logical expert; the NVFP4 kernel takes the max.
         self._w2_input_scales = torch.zeros(self.num_logical_experts, device="cpu")
         self.l2_activation_scale = 1.0
-        # Opt-in (K31_NVFP4_CKPT_SCALES=1, patched header): the checkpoint's scales as they are. The dispatch
-        # quantizes every token with the static w1/w3 `input_scale` (one value shared by all experts: their max, as
-        # vLLM's FlashInfer NVFP4 MoE does), and each expert quantizes its intermediate with its own `w2.input_scale`.
+        # NVFP4 (patched header; K31_NVFP4_CKPT_SCALES=0 for per-token dispatch scales): the checkpoint's scales as
+        # they are. The dispatch quantizes every token with the static w1/w3 `input_scale` (one value shared by all
+        # experts: their max, as vLLM's FlashInfer NVFP4 MoE does), and each expert quantizes its intermediate with
+        # its own `w2.input_scale`.
         self.ckpt_scales = (
-            weight_format.uses_nvfp4_api and os.environ.get("K31_NVFP4_CKPT_SCALES") == "1"
+            weight_format.uses_nvfp4_api and os.environ.get("K31_NVFP4_CKPT_SCALES", "1") == "1"
         )
-        if self.ckpt_scales and os.environ.get("K31_NVFP4_SITU_HEADER") != "1":
+        if self.ckpt_scales and not _k31_situ_header():
             raise NotImplementedError(
-                "NVFP4 MegaMoE checkpoint scales need the patched DeepGEMM header (K31_NVFP4_SITU_HEADER=1)."
+                "NVFP4 MegaMoE checkpoint scales need the patched DeepGEMM header (VLLM_K31_NVFP4_SITU_PATCH)."
             )
         self._w13_input_scales = torch.zeros(self.num_logical_experts, device="cpu")
         self.x_static_scale: float | None = None
@@ -967,7 +981,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         ok = getattr(self, "_k31_m1_ok", None)
         if ok is None:
             ok = False
-            if os.environ.get("K31_M1") == "1" and self.weight_format.uses_nvfp4_api and self.ckpt_scales \
+            if os.environ.get("K31_M1", _K31_HYB_DEFAULT) == "1" and self.weight_format.uses_nvfp4_api and self.ckpt_scales \
                     and not self.has_fused_shared_experts:
                 from vllm.model_executor.layers.fused_moe import k31_predispatch
 

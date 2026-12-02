@@ -919,6 +919,18 @@ def predispatch_route(symm_buffer, topk_ids, topk_weights, is_padding, num_token
 
 
 @functools.cache
+def header_supports_situ() -> bool:
+    """Whether the loaded DeepGEMM package has the Kimi K3 NVFP4 MegaMoE header (SiTU epilogue and static input
+    scales, build option VLLM_K31_NVFP4_SITU_PATCH)."""
+    path = os.path.join(_include_dir(), "deep_gemm", "impls", "sm100_nvfp4_mega_moe.cuh")
+    try:
+        with open(path) as f:
+            return "nvfp4_situ_sigmoid_f32x2" in f.read()
+    except OSError:
+        return False
+
+
+@functools.cache
 def header_supports_px() -> bool:
     """Whether the loaded DeepGEMM package has the staged-launch NVFP4 MegaMoE header."""
     path = os.path.join(_include_dir(), "deep_gemm", "impls", "sm100_nvfp4_mega_moe.cuh")

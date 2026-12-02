@@ -13,7 +13,8 @@ DCP size), so prefill block `j` pairs with decode block `j`.
 State pages (Mamba/KDA) are not DCP-sharded and keep the regular hetero-TP
 read path; only attention regions go through the staging buffer.
 
-Enabled on the decode side by `VLLM_NIXL_DCP_GATHER=1`.
+On by default on a hybrid (Mamba) DCP decode that pulls, which cannot pair
+with a non-DCP prefill otherwise; `VLLM_NIXL_DCP_GATHER=1` / `=0` forces it.
 """
 
 from __future__ import annotations
@@ -38,8 +39,10 @@ _INDEXER_TILE_TOKENS = 64
 _INDEXER_SCALE_BYTES = 4
 
 
-def dcp_gather_enabled() -> bool:
-    return os.environ.get("VLLM_NIXL_DCP_GATHER", "0") == "1"
+def dcp_gather_enabled() -> bool | None:
+    """VLLM_NIXL_DCP_GATHER=1 / =0, or None when unset (the worker decides)."""
+    value = os.environ.get("VLLM_NIXL_DCP_GATHER")
+    return None if value is None else value == "1"
 
 
 def dcp_gather_num_slots() -> int:
@@ -51,9 +54,10 @@ def dcp_gather_scatter_on_model_stream() -> bool:
 
     A side-stream scatter can hold SMs that a full-GPU kernel of the next
     layers (e.g. a persistent MoE) needs, and with expert parallelism one
-    rank's late start delays every rank.
+    rank's late start delays every rank. Default; `side` runs it on a side
+    stream.
     """
-    return os.environ.get("VLLM_NIXL_DCP_GATHER_SCATTER_STREAM", "side") == "model"
+    return os.environ.get("VLLM_NIXL_DCP_GATHER_SCATTER_STREAM", "model") == "model"
 
 
 def dcp_gather_owner_mode() -> bool:
@@ -62,9 +66,9 @@ def dcp_gather_owner_mode() -> bool:
     The page's owner copies every rank's tokens out of it: its own into its
     KV cache, the others into a pack buffer that it then writes (NIXL WRITE)
     straight into their KV caches. Every page crosses the network once per
-    DCP group instead of once per rank.
+    DCP group instead of once per rank. Default; `0` reads on every rank.
     """
-    return os.environ.get("VLLM_NIXL_DCP_GATHER_OWNER", "0") == "1"
+    return os.environ.get("VLLM_NIXL_DCP_GATHER_OWNER", "1") == "1"
 
 
 def gather_page_owner(req_id: str, pos: int, dcp_size: int) -> int:

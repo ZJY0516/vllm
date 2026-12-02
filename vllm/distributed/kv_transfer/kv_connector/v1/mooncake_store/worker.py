@@ -132,7 +132,9 @@ _K31_TAIL_STORE = (
     _K31_TAIL_LOOKUP and os.environ.get("VLLM_DFLASH_SWA_TAIL_STORE", "0") == "1"
 )
 
-# Store retention for low-value boundary keys (opt-in, all off by default).
+# Store retention for low-value boundary keys (opt-in, all off by default). The
+# connector's kv_connector_extra_config keys `short_tail_ttl_s` and
+# `aligned_state_ttl_s` set the two delays (else the env vars below).
 # Each rank removes, after a delay, only keys it put itself; reads stay exact
 # prefix hits, so a removed key only means recomputation.
 #  - Short-prompt tails: a prompt below VLLM_MOONCAKE_SHORT_TAIL_MAX_TOKENS has
@@ -156,7 +158,6 @@ _K31_ALIGNED_STATE_TTL_S = float(
 _K31_ALIGNED_STATE_TTL_MIN_BLOCKS = int(
     os.environ.get("VLLM_MOONCAKE_ALIGNED_STATE_TTL_MIN_BLOCKS", "3")
 )
-_K31_STORE_TTL = _K31_SHORT_TAIL_TTL_S > 0 or _K31_ALIGNED_STATE_TTL_S > 0
 
 
 def _k31_tail_floor(spec, ref_tokens: int | None) -> int | None:
@@ -717,6 +718,10 @@ class KVCacheStoreSendingThread(KVTransferThread):
         supports_group_ids: bool = False,
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
+        store_ttls: tuple[float, float] = (
+            _K31_SHORT_TAIL_TTL_S,
+            _K31_ALIGNED_STATE_TTL_S,
+        ),
     ):
         super().__init__(
             store,
@@ -765,9 +770,11 @@ class KVCacheStoreSendingThread(KVTransferThread):
         self._tail_collector = _ConsumedTailCollector(
             store, self._record_operation, envs.VLLM_MOONCAKE_TAIL_GC_DELAY_S
         )
+        # (short-prompt tail, block-aligned Mamba state) delays in seconds.
+        self._short_tail_ttl_s, self._aligned_state_ttl_s = store_ttls
         self._ttl_collector = (
             _ConsumedTailCollector(store, self._record_operation, 0.0, "ttl_remove")
-            if _K31_STORE_TTL
+            if self._short_tail_ttl_s > 0 or self._aligned_state_ttl_s > 0
             else None
         )
 
@@ -1104,8 +1111,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
         return True
 
     def _ttl_delays(self, req_meta: ReqMeta) -> dict[str, float]:
-        """Retention delay of each boundary key this job may put (see the
-        ``_K31_SHORT_TAIL_TTL_S`` / ``_K31_ALIGNED_STATE_TTL_S`` rules)."""
+        """Retention delay of each boundary key this job may put (see the store
+        retention rules above `_K31_SHORT_TAIL_TTL_S`)."""
         delays: dict[str, float] = {}
         num_prompt = req_meta.num_prompt_tokens
         hash_block_size = self.coord.hash_block_size
@@ -1115,7 +1122,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
             else None
         )
         short = (
-            _K31_SHORT_TAIL_TTL_S > 0
+            self._short_tail_ttl_s > 0
             and num_prompt is not None
             and num_prompt < _K31_SHORT_TAIL_MAX_TOKENS
         )
@@ -1127,12 +1134,12 @@ class KVCacheStoreSendingThread(KVTransferThread):
             block_aligned = num_tokens % db.store_layout.block_size == 0
             delay: float | None = None
             if is_mamba and block_aligned and num_tokens != tail_boundary:
-                if _K31_ALIGNED_STATE_TTL_S > 0 and num_tokens >= (
+                if self._aligned_state_ttl_s > 0 and num_tokens >= (
                     _K31_ALIGNED_STATE_TTL_MIN_BLOCKS * db.store_layout.block_size
                 ):
-                    delay = _K31_ALIGNED_STATE_TTL_S
+                    delay = self._aligned_state_ttl_s
             elif short and num_tokens == tail_boundary:
-                delay = _K31_SHORT_TAIL_TTL_S
+                delay = self._short_tail_ttl_s
             if delay is None:
                 continue
             for _, _, end, key_hash in self._boundary_chunks(
@@ -1914,6 +1921,10 @@ class MooncakeStoreWorker:
         self.kv_role = kv_role
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
+        self._store_ttls = (
+            float(extra_config.get("short_tail_ttl_s", _K31_SHORT_TAIL_TTL_S)),
+            float(extra_config.get("aligned_state_ttl_s", _K31_ALIGNED_STATE_TTL_S)),
+        )
         self.can_put = (
             self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         )
@@ -2622,6 +2633,7 @@ class MooncakeStoreWorker:
                     group.kv_cache_spec.prefix_cacheable
                     for group in self._kv_cache_groups
                 ],
+                store_ttls=self._store_ttls,
             )
             self.kv_send_thread.start()
 

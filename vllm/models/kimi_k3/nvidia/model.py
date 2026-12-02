@@ -354,6 +354,9 @@ class KimiRoutedOutputTransform(nn.Module):
 
 def make_kimi_k3_mega_moe_expert_params_mapping(
     num_experts: int,
+    *,
+    nvfp4: bool = False,
+    ckpt_scales: bool = False,
 ) -> list[tuple[str, str, int, str]]:
     mapping = []
     for expert_id in range(num_experts):
@@ -369,8 +372,8 @@ def make_kimi_k3_mega_moe_expert_params_mapping(
                         shard_id,
                     )
                 )
-    if os.environ.get("K31_NVFP4_MEGAMOE") == "1":
-        # NVFP4 MegaMoE (K31_NVFP4_MEGAMOE=1): ModelOpt NVFP4 names. `.weight` also prefixes `.weight_scale_2`
+    if nvfp4:
+        # NVFP4 MegaMoE: ModelOpt NVFP4 names. `.weight` also prefixes `.weight_scale_2`
         # (substring replacement keeps the suffix); w2 `input_scale` is the static L2
         # activation scale; w1/w3 `input_scale` are skipped in load_weights (the
         # NVFP4 MegaMoE dispatch uses per-token scales).
@@ -388,8 +391,8 @@ def make_kimi_k3_mega_moe_expert_params_mapping(
             mapping.append(
                 ("experts.w2_input_scale", f"experts.{expert_id}.w2.input_scale", expert_id, "w2")
             )
-            if os.environ.get("K31_NVFP4_CKPT_SCALES") == "1":
-                # K31_NVFP4_CKPT_SCALES=1: the static dispatch scale comes from w1/w3 `input_scale`.
+            if ckpt_scales:
+                # Checkpoint scales: the static dispatch scale comes from w1/w3 `input_scale`.
                 for shard_id in ("w1", "w3"):
                     mapping.append(
                         (
@@ -400,6 +403,25 @@ def make_kimi_k3_mega_moe_expert_params_mapping(
                         )
                     )
     return mapping
+
+
+def _mega_moe_experts_nvfp4(quant_config: QuantizationConfig | None, prefix: str) -> bool:
+    """Whether the routed experts at `prefix` run on the NVFP4 MegaMoE: the checkpoint's quant config
+    lists them as NVFP4 (ModelOpt mixed precision). K31_NVFP4_MEGAMOE=1 / =0 overrides it."""
+    env = os.environ.get("K31_NVFP4_MEGAMOE")
+    if env is not None:
+        return env == "1"
+    resolve = getattr(quant_config, "_resolve_quant_algo", None)
+    return resolve is not None and resolve(prefix) == "NVFP4"
+
+
+def kimi_k3_mega_moe_load_flags(model: nn.Module) -> tuple[bool, bool]:
+    """(NVFP4 routed experts, checkpoint input scales) of the model's MegaMoE layers."""
+    experts = [m.experts for m in model.modules() if isinstance(m, KimiMoE) and m.use_mega_moe]
+    return (
+        any(e.weight_format.uses_nvfp4_api for e in experts),
+        any(e.ckpt_scales for e in experts),
+    )
 
 
 class KimiMoE(nn.Module):
@@ -600,10 +622,9 @@ class KimiMoE(nn.Module):
                     alpha=activation_situ_beta or 1.0,
                     beta=activation_situ_linear_beta or 0.0,
                 ),
-                # Opt-in: K31_NVFP4_MEGAMOE=1 runs the NVFP4 checkpoint's routed experts on NVFP4 MegaMoE
                 weight_format=(
                     MEGA_MOE_NVFP4
-                    if os.environ.get("K31_NVFP4_MEGAMOE") == "1"
+                    if _mega_moe_experts_nvfp4(quant_config, f"{prefix}.experts")
                     else MEGA_MOE_MXFP4
                 ),
                 prefix=f"{prefix}.experts",
@@ -1595,9 +1616,10 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             for module in self.modules()
             if isinstance(module, KimiMoE)
         )
+        mega_nvfp4, mega_ckpt_scales = kimi_k3_mega_moe_load_flags(self)
         if self.config.is_moe and use_mega_moe:
             expert_params_mapping = make_kimi_k3_mega_moe_expert_params_mapping(
-                self.config.num_experts
+                self.config.num_experts, nvfp4=mega_nvfp4, ckpt_scales=mega_ckpt_scales
             )
         elif self.config.is_moe:
             # Params for weights, fp8 weight scales, fp8 activation scales
@@ -1637,9 +1659,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             if "rotary_emb.inv_freq" in name:
                 continue
             if (
-                use_mega_moe
-                and os.environ.get("K31_NVFP4_MEGAMOE") == "1"
-                and os.environ.get("K31_NVFP4_CKPT_SCALES") != "1"
+                mega_nvfp4
+                and not mega_ckpt_scales
                 and ".experts." in name
                 and (name.endswith(".w1.input_scale") or name.endswith(".w3.input_scale"))
             ):
