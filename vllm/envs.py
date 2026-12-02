@@ -221,6 +221,7 @@ if TYPE_CHECKING:
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
+    VLLM_PD_ROLE: str = ""
     VLLM_KIMI_K3_LOW_LATENCY_DECODE: bool = False
     VLLM_KIMI_K3_VERIFY_ROWS: int = 0
     VLLM_KIMI_K3_FRONT_SITU_GEMM: bool = False
@@ -1765,6 +1766,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_K3_HYBRID_EP_MOE": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_HYBRID_EP_MOE", "0"))
     ),
+    # Role of this engine in a P/D disaggregated deployment, for role-dependent
+    # defaults (the KV connectors may be kv_both on both sides). "prefill" turns
+    # on the DFlash/DSpark drafter sliding-window rules for prefix-cache and
+    # Mooncake store hits: sub-block hits (VLLM_SWA_FINE_GRAINED_HITS), the
+    # tail-window hit rule of vllm-project/vllm#64109 (VLLM_DFLASH_SWA_TAIL_HITS)
+    # and storing only that tail (VLLM_DFLASH_SWA_TAIL_STORE); each of those
+    # still overrides. Empty (default) or "decode": unchanged.
+    "VLLM_PD_ROLE": env_with_choices("VLLM_PD_ROLE", "", ["", "prefill", "decode"]),
     # Kimi K3 TP8 x DCP8 decode instances that serve a few requests each (P/D
     # decode at 1-11 requests per engine, 5-55 verify rows): turn on the measured
     # low-latency entries of the specialized decode step (DSA attention chain,

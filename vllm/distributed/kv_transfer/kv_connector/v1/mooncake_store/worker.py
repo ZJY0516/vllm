@@ -112,8 +112,13 @@ from .metrics import MooncakeStoreConnectorStats
 logger = init_logger(__name__)
 
 
-# DFlash/DSpark drafter tail rule for store lookups (opt-in, VLLM_DFLASH_SWA_TAIL_HITS=1).
-_K31_TAIL_LOOKUP = os.environ.get("VLLM_DFLASH_SWA_TAIL_HITS", "0") == "1"
+# DFlash/DSpark drafter tail rule for store lookups and tail-only puts: on by
+# default on a P/D prefill engine (VLLM_PD_ROLE=prefill);
+# VLLM_DFLASH_SWA_TAIL_HITS / VLLM_DFLASH_SWA_TAIL_STORE =1 / =0 force them.
+_PD_PREFILL_DEFAULT = "1" if envs.VLLM_PD_ROLE == "prefill" else "0"
+_K31_TAIL_LOOKUP = (
+    os.environ.get("VLLM_DFLASH_SWA_TAIL_HITS", _PD_PREFILL_DEFAULT) == "1"
+)
 
 
 def _k31_draft_swa_reach(spec) -> int | None:
@@ -129,7 +134,8 @@ def _k31_draft_swa_reach(spec) -> int | None:
 
 
 _K31_TAIL_STORE = (
-    _K31_TAIL_LOOKUP and os.environ.get("VLLM_DFLASH_SWA_TAIL_STORE", "0") == "1"
+    _K31_TAIL_LOOKUP
+    and os.environ.get("VLLM_DFLASH_SWA_TAIL_STORE", _PD_PREFILL_DEFAULT) == "1"
 )
 
 # Store retention for low-value boundary keys (opt-in, all off by default). The
@@ -654,7 +660,7 @@ class _ConsumedTailCollector:
                 logger.exception("Mooncake tail collector sweep failed")
 
     def remove_due(self, now: float) -> None:
-        """Remove every key due by ``now``; requeue failures for a retry."""
+        """Remove every key due by `now`; requeue failures for a retry."""
         with self._lock:
             due = [entry for entry in self._pending if entry[0] <= now]
             if not due:
@@ -891,8 +897,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
     def _boundary_chunks(
         self, group_id: int, num_tokens: int, block_hashes: Sequence[BlockHash]
     ) -> Iterator[tuple[int, int, int, BlockHash]]:
-        """Yield ``(block_start, start, end, key_hash)`` for each Store chunk
-        this rank writes for the group's block ending at ``num_tokens``."""
+        """Yield `(block_start, start, end, key_hash)` for each Store chunk
+        this rank writes for the group's block ending at `num_tokens`."""
         if not self.group_participates[group_id] or num_tokens == 0:
             return
         hash_block_size = self.coord.hash_block_size
@@ -987,9 +993,9 @@ class KVCacheStoreSendingThread(KVTransferThread):
         return results
 
     def _superseded_tail_keys(self, req_meta: ReqMeta) -> list[str]:
-        """This rank's Store keys of the tails listed in ``remove_tail_keys``.
+        """This rank's Store keys of the tails listed in `remove_tail_keys`.
 
-        Keys are built as ``_boundary_puts`` built them. Only a tail's final
+        Keys are built as `_boundary_puts` built them. Only a tail's final
         chunk qualifies, and only when it ends off a chunk boundary: any other
         chunk key also names a full chunk of every longer prefix.
         """

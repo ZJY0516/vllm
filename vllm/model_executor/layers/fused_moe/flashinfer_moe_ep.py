@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import sys
 from dataclasses import dataclass
@@ -36,11 +37,24 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
 
-# VLLM_K31_KIMI_MEGAMOE=1 (opt-in): run SiTU (Kimi K3/K3.1) routed experts on the
-# FlashInfer >= 0.7.5 Kimi K3 MegaMoE provider (`Sm100_KimiK3_MegaMoeConfig`) with
-# the checkpoint's packed weights (MXFP4 x MXFP8 or NVFP4).
-def _kimi_k3_megamoe_enabled() -> bool:
-    return os.environ.get("VLLM_K31_KIMI_MEGAMOE", "0") == "1"
+@functools.cache
+def _kimi_k3_megamoe_available() -> bool:
+    try:
+        from flashinfer.moe_ep import Sm100_KimiK3_MegaMoeConfig  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+# The CuTeDSL backend runs SiTU (Kimi K3/K3.1) routed experts on the FlashInfer
+# >= 0.7.5 Kimi K3 MegaMoE provider (`Sm100_KimiK3_MegaMoeConfig`) with the
+# checkpoint's packed weights (MXFP4 x MXFP8 or NVFP4) when the installed
+# FlashInfer ships it. VLLM_K31_KIMI_MEGAMOE=1 / =0 forces it.
+def kimi_k3_megamoe_enabled() -> bool:
+    env = os.environ.get("VLLM_K31_KIMI_MEGAMOE")
+    if env is not None:
+        return env == "1"
+    return _kimi_k3_megamoe_available()
 
 
 def _kimi_k3_workspace_pool_key(self, fleet_params) -> tuple:
@@ -222,13 +236,13 @@ def flashinfer_moe_ep_unsupported_reasons(
     if moe.swiglu_alpha is not None or moe.swiglu_beta is not None:
         unsupported.append("custom SwiGLU alpha or beta")
     # SiTU is passed to the NVFP4 CuTeDSL megakernel, and to the Kimi K3
-    # MegaMoE provider (VLLM_K31_KIMI_MEGAMOE=1) for NVFP4 or MXFP4 weights;
+    # MegaMoE provider (kimi_k3_megamoe_enabled) for NVFP4 or MXFP4 weights;
     # the other kernel configs are built without it.
     if moe.activation == MoEActivation.SITU and not (
         spec.kernel == "cutedsl"
         and (
             weight_format == "nvfp4"
-            or (weight_format == "mxfp4" and _kimi_k3_megamoe_enabled())
+            or (weight_format == "mxfp4" and kimi_k3_megamoe_enabled())
         )
     ):
         unsupported.append(
@@ -320,7 +334,7 @@ def mxfp4_moe_ep_weights(
     w2_scale: torch.Tensor,
 ) -> FlashInferMoeEpWeights:
     spec = flashinfer_moe_ep_backend_spec(moe_backend)
-    if spec.kernel == "deep_gemm" or _kimi_k3_megamoe_enabled():
+    if spec.kernel == "deep_gemm" or kimi_k3_megamoe_enabled():
         # The Kimi K3 MegaMoE provider takes the packed MXFP4 data and E8M0 scales.
         return FlashInferMoeEpWeights(w13, w2, w13_scale, w2_scale)
     return FlashInferMoeEpWeights(
@@ -589,7 +603,7 @@ class FlashInferMoeEp:
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
         return (
-            _kimi_k3_megamoe_enabled()
+            kimi_k3_megamoe_enabled()
             and moe.activation == MoEActivation.SITU
             and weights.w13_scale is not None
             and weights.w13.dtype == torch.uint8

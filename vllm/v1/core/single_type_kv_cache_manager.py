@@ -7,6 +7,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, ClassVar
 
+import vllm.envs as envs
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.math_utils import cdiv
@@ -957,8 +958,13 @@ class RSWAManager(FullAttentionManager):
 
 # Backport of the DFlash/DSpark tail hit rule (vLLM #64109) for sliding-window
 # drafter groups; the image's only sliding-window group is the drafter's.
-# Only draft-model sliding-window groups (`is_draft`) take the rule.
-_DFLASH_SWA_TAIL_HITS = os.environ.get("VLLM_DFLASH_SWA_TAIL_HITS", "0") == "1"
+# Only draft-model sliding-window groups (`is_draft`) take the rule. On by
+# default on a P/D prefill engine (VLLM_PD_ROLE=prefill), like the sub-block
+# hits below; VLLM_DFLASH_SWA_TAIL_HITS=1 / =0 forces it.
+_PD_PREFILL_DEFAULT = "1" if envs.VLLM_PD_ROLE == "prefill" else "0"
+_DFLASH_SWA_TAIL_HITS = (
+    os.environ.get("VLLM_DFLASH_SWA_TAIL_HITS", _PD_PREFILL_DEFAULT) == "1"
+)
 _dflash_tail_logged: set[tuple[bool, bool]] = set()
 
 
@@ -992,12 +998,13 @@ def dflash_tail_hit_kwargs(manager_cls: type, num_request_tokens: int | None) ->
 
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
-    # Opt-in sub-block (hash-unit) prefix-cache hits: the matched window's last
-    # block may be a cached partial block, as in FullAttentionManager. Without
-    # it, a sliding-window group makes the whole hybrid cache fall back to
-    # scheduler-block (LCM) aligned hits.
+    # Sub-block (hash-unit) prefix-cache hits: the matched window's last block
+    # may be a cached partial block, as in FullAttentionManager. Without it, a
+    # sliding-window group makes the whole hybrid cache fall back to
+    # scheduler-block (LCM) aligned hits. On by default on a P/D prefill engine;
+    # VLLM_SWA_FINE_GRAINED_HITS=1 / =0 forces it.
     supports_fine_grained_hash_lookup: ClassVar[bool] = (
-        os.environ.get("VLLM_SWA_FINE_GRAINED_HITS", "0") == "1"
+        os.environ.get("VLLM_SWA_FINE_GRAINED_HITS", _PD_PREFILL_DEFAULT) == "1"
     )
 
     def __init__(self, kv_cache_spec: SlidingWindowSpec, **kwargs) -> None:

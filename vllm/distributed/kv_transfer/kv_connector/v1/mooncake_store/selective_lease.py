@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol, cast
 
+import vllm.envs as envs
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
     ChunkedTokenDatabase,
     MooncakeLookupResult,
@@ -37,9 +38,10 @@ _LEASE_ROUNDS = 2
 
 
 # Tail-window store of the draft sliding-window group (see worker.py).
+_PD_PREFILL_DEFAULT = "1" if envs.VLLM_PD_ROLE == "prefill" else "0"
 _K31_TAIL_STORE = (
-    os.environ.get("VLLM_DFLASH_SWA_TAIL_HITS", "0") == "1"
-    and os.environ.get("VLLM_DFLASH_SWA_TAIL_STORE", "0") == "1"
+    os.environ.get("VLLM_DFLASH_SWA_TAIL_HITS", _PD_PREFILL_DEFAULT) == "1"
+    and os.environ.get("VLLM_DFLASH_SWA_TAIL_STORE", _PD_PREFILL_DEFAULT) == "1"
 )
 
 

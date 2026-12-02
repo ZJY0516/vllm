@@ -30,6 +30,9 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
 )
+from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
+    kimi_k3_megamoe_enabled,
+)
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
     fused_grouped_topk,
@@ -630,13 +633,13 @@ class KimiMoE(nn.Module):
                 prefix=f"{prefix}.experts",
             )
         else:
-            # Opt-in (K31_EPLB_FI=1): register the stock MoE runner (e.g. the
-            # FlashInfer MoE-EP backends) with EPLB too; without it `--enable-eplb`
-            # leaves these layers unregistered and the rebalancer silently off.
+            # With `--enable-eplb`, register the stock MoE runner (e.g. the
+            # FlashInfer MoE-EP backends) with EPLB too, so the rebalancer covers
+            # these layers (K31_EPLB_FI=0 leaves them unregistered).
             parallel_config = vllm_config.parallel_config
             self.eplb_fi = (
                 parallel_config.enable_eplb
-                and os.environ.get("K31_EPLB_FI") == "1"
+                and os.environ.get("K31_EPLB_FI", "1") == "1"
             )
             n_redundant = (
                 parallel_config.eplb_config.num_redundant_experts or 0
@@ -937,13 +940,13 @@ class KimiDecoderLayer(nn.Module):
             and layer_idx % config.moe_layer_freq == 0
         )
 
-        # The FlashInfer Kimi K3 MegaMoE (VLLM_K31_KIMI_MEGAMOE=1, opt-in) also takes
-        # sequence-parallel MoE inputs, like DeepGEMM MegaMoE.
+        # The FlashInfer Kimi K3 MegaMoE (CuTeDSL backend, see kimi_k3_megamoe_enabled)
+        # also takes sequence-parallel MoE inputs, like DeepGEMM MegaMoE.
         use_mega_moe = (
             vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
             or (
-                os.environ.get("VLLM_K31_KIMI_MEGAMOE", "0") == "1"
-                and vllm_config.kernel_config.moe_backend == "flashinfer_moe_ep_cutedsl"
+                vllm_config.kernel_config.moe_backend == "flashinfer_moe_ep_cutedsl"
+                and kimi_k3_megamoe_enabled()
             )
         )
         self.use_sequence_parallel = (
@@ -1223,13 +1226,13 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         self.attn_res_block_size: int | None = config.attn_res_block_size
         self.use_attn_res = self.attn_res_block_size is not None
         parallel_config = vllm_config.parallel_config
-        # The FlashInfer Kimi K3 MegaMoE (VLLM_K31_KIMI_MEGAMOE=1, opt-in) also takes
-        # sequence-parallel MoE inputs, like DeepGEMM MegaMoE.
+        # The FlashInfer Kimi K3 MegaMoE (CuTeDSL backend, see kimi_k3_megamoe_enabled)
+        # also takes sequence-parallel MoE inputs, like DeepGEMM MegaMoE.
         use_mega_moe = (
             vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
             or (
-                os.environ.get("VLLM_K31_KIMI_MEGAMOE", "0") == "1"
-                and vllm_config.kernel_config.moe_backend == "flashinfer_moe_ep_cutedsl"
+                vllm_config.kernel_config.moe_backend == "flashinfer_moe_ep_cutedsl"
+                and kimi_k3_megamoe_enabled()
             )
         )
         self.use_sequence_parallel = (
@@ -1624,8 +1627,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         elif self.config.is_moe:
             # Params for weights, fp8 weight scales, fp8 activation scales
             # (param_name, weight_name, expert_id, shard_id)
-            # With K31_EPLB_FI=1, physical replicas load their logical expert's
-            # weights.
+            # With EPLB on these layers (eplb_fi), physical replicas load their
+            # logical expert's weights.
             fi_moe = next(
                 (m for m in self.modules()
                  if isinstance(m, KimiMoE) and getattr(m, "eplb_fi", False)),
