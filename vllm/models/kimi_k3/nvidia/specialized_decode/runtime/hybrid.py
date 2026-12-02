@@ -168,34 +168,34 @@ def run_stock_moe(module, x):
     return sp_all_gather(module(sp_shard(x)))[: x.shape[0]]
 
 
-# Opt-in hybrid-step MoE with the shared expert TP-sharded over the group (all off by default):
+# Hybrid-step MoE with the shared expert TP-sharded over the group (on by default; =0 turns one off):
 #   VLLM_K31_HYB_TPMOE=1        TpSharedMoe: one TP all-reduce replaces the stock all-gather
 #   VLLM_K31_HYB_TPMOE_SIDE=1   the shared partial on a side stream
 #   VLLM_K31_HYB_TPMOE_SK=1     the shard's router and latent down on the split-K core
 #   VLLM_K31_HYB_TPMOE_MX=1     MXFP8 slices of an MXFP8 (NVFP4 checkpoint) shared expert
 #   VLLM_K31_HYB_TPMOE_CHECK=N  compare the first N eager calls with the stock MoE (debug)
-_TPMOE = os.environ.get("VLLM_K31_HYB_TPMOE", "0") == "1"
+_TPMOE = os.environ.get("VLLM_K31_HYB_TPMOE", "1") == "1"
 _TPMOE_CHECK = int(os.environ.get("VLLM_K31_HYB_TPMOE_CHECK", "0") or 0)
-_TPMOE_SIDE = os.environ.get("VLLM_K31_HYB_TPMOE_SIDE", "0") == "1"
-_TPMOE_SK = os.environ.get("VLLM_K31_HYB_TPMOE_SK", "0") == "1"
+_TPMOE_SIDE = os.environ.get("VLLM_K31_HYB_TPMOE_SIDE", "1") == "1"
+_TPMOE_SK = os.environ.get("VLLM_K31_HYB_TPMOE_SK", "1") == "1"
 _SIDE = []
 # Opt-in: K31_HYB_SIDE_PRIO=<p> gives the shared-expert side stream priority p
 # (negative = higher), so its work takes freed SMs before MegaMoE does.
 _SIDE_PRIO = os.environ.get("K31_HYB_SIDE_PRIO")
 _PRE = []
-# Opt-in, both off by default (bitwise-identical outputs either way):
+# Both on by default (=0 turns one off; bitwise-identical outputs either way):
 #   VLLM_K31_HYB_NOPAD=1    group rows not a multiple of tp: the TpSharedMoe layers'
 #                           AttnRes writes into one zero-padded buffer per step instead
 #                           of a per-layer pad copy between AttnRes and the router
 #   VLLM_K31_HYB_DSTREAM=1  (any non-zero value) the shard's latent down projection runs
 #                           on its own stream, forked right after the router launch,
 #                           beside the top-k -> pre-dispatch chain instead of after it
-_NOPAD = os.environ.get("VLLM_K31_HYB_NOPAD", "0") == "1"
-_DSTREAM = os.environ.get("VLLM_K31_HYB_DSTREAM", "0") not in ("", "0")
-# VLLM_K31_HYB_FOLD=1 (default off): fold the replicated latent down/up projections
+_NOPAD = os.environ.get("VLLM_K31_HYB_NOPAD", "1") == "1"
+_DSTREAM = os.environ.get("VLLM_K31_HYB_DSTREAM", "1") not in ("", "0")
+# VLLM_K31_HYB_FOLD (default on, =0 off): fold the replicated latent down/up projections
 # over the TP group (runtime/fold.py); needs a MegaMoE with the folded dispatch and
-# combine (`experts.k31_fold_enabled` / `k31_fold_forward`).
-_FOLD = os.environ.get("VLLM_K31_HYB_FOLD", "0") == "1"
+# combine (`experts.k31_fold_enabled` / `k31_fold_forward`), else the unfolded path.
+_FOLD = os.environ.get("VLLM_K31_HYB_FOLD", "1") == "1"
 # Token tile of the folded down projection's split-K kernel (more tiles = more CTAs
 # over the 448-row weight slice; the per-element K order does not depend on it).
 _FOLD_NTILE = int(os.environ.get("VLLM_K31_HYB_FOLD_NTILE", "32") or 32)
@@ -747,7 +747,7 @@ class HybridStep:
                     and (
                         (se.gate_up_proj.weight.dtype == torch.bfloat16
                          and se.down_proj.weight.dtype == torch.bfloat16)
-                        or (os.environ.get("VLLM_K31_HYB_TPMOE_MX", "0") == "1"
+                        or (os.environ.get("VLLM_K31_HYB_TPMOE_MX", "1") == "1"
                             and mxfp8_linear(se.gate_up_proj) and mxfp8_linear(se.down_proj)
                             and (output_rows(se.gate_up_proj) // 2 // runtime.tp) % 32 == 0)
                     )

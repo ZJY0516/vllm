@@ -809,7 +809,11 @@ class ShardedMarkov:
         self.max_rows = min(max_rows, ROWS_CAP)
         # K31_S31MK_ROWS: serve up to that many sampled rows; above ROWS_CAP the
         # final logits gather takes vLLM's TP all-gather (same [M, V] layout).
-        self.rows_cap = max(ROWS_CAP, int(os.environ.get("K31_S31MK_ROWS", "0") or 0))
+        # Default 256 in the hybrid decode (VLLM_KIMI_K3_HYBRID_EP_MOE), else ROWS_CAP.
+        import vllm.envs as envs
+
+        rows = os.environ.get("K31_S31MK_ROWS", "256" if envs.VLLM_KIMI_K3_HYBRID_EP_MOE else "0")
+        self.rows_cap = max(ROWS_CAP, int(rows or 0))
         self.calls = 0
         self.off = False
         self.device = device

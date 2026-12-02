@@ -205,15 +205,17 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
         return output.view(output_shape)
 
 
-# Opt-in (K31_MXFP8_TACTICS=1): fixed cute-dsl tactics for the Kimi K3.1 NVFP4
+# K31_MXFP8_TACTICS (default on in the Kimi K3 hybrid decode, VLLM_KIMI_K3_HYBRID_EP_MOE,
+# else off): fixed cute-dsl tactics for the Kimi K3.1 NVFP4
 # checkpoint's MXFP8 linears at decode rows, picked by timing every valid tactic with
 # cold weights (the untuned default and the autotuner, which profiles one hot weight,
 # pick slower ones there). Output equals the default tactic's bit for bit at the timed
 # rows. {(N, K): [(max rows, tactic), ...]}, applied for 33 <= rows <= 80.
-# Opt-in (K31_MXFP8_FASTQ=1): decode-row activation quantization by k31_mxfp8q (the CuTe-DSL quantizer's
+# K31_MXFP8_FASTQ (default as K31_MXFP8_TACTICS): decode-row activation quantization by k31_mxfp8q (the CuTe-DSL quantizer's
 # arithmetic, laid out over the real rows); checked bitwise against mxfp8_e4m3_quantize on the first eager call per
 # width, which falls back to the stock quantizer on any difference.
-_K31_FASTQ = __import__("os").environ.get("K31_MXFP8_FASTQ") == "1"
+_K31_HYB_DEFAULT = "1" if __import__("vllm.envs").envs.VLLM_KIMI_K3_HYBRID_EP_MOE else "0"
+_K31_FASTQ = __import__("os").environ.get("K31_MXFP8_FASTQ", _K31_HYB_DEFAULT) == "1"
 _K31_FASTQ_OK: dict = {}
 
 
@@ -282,13 +284,13 @@ _k31_cache: dict = {}
 def _k31_tactic_mm(a, b, a_descale, b_descale, out_dtype):
     import os
 
-    if os.environ.get("K31_MXFP8_TACTICS") != "1":
+    if os.environ.get("K31_MXFP8_TACTICS", _K31_HYB_DEFAULT) != "1":
         return None
     m = a.shape[0]
     K, N = b.shape
     plan = _K31_TACTICS.get((N, K))
     if plan is None or not 33 <= m <= 80:
-        hyb = _K31_TACTICS_HYB.get((N, K)) if os.environ.get("K31_MXFP8_TACTICS_HYB") == "1" else None
+        hyb = _K31_TACTICS_HYB.get((N, K)) if os.environ.get("K31_MXFP8_TACTICS_HYB", _K31_HYB_DEFAULT) == "1" else None
         tactic = next((t for lo, hi, t in hyb if lo <= m <= hi), None) if hyb else None
         if tactic is None:
             return None

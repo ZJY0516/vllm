@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Latent MoE folded over the TP group (hybrid step, opt-in VLLM_K31_HYB_FOLD=1).
+"""Latent MoE folded over the TP group (hybrid step, VLLM_K31_HYB_FOLD, default on).
 
 The routed latent down/up projections are replicated on every TP rank. Folded, TP
 rank k owns latent columns [k * P, (k + 1) * P) (P = latent / tp): it computes that

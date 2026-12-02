@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Decode-row MXFP8 activation quantization (opt-in, K31_MXFP8_FASTQ=1): one kernel with the arithmetic of FlashInfer's CuTe-DSL
+"""Decode-row MXFP8 activation quantization (K31_MXFP8_FASTQ, default on in the hybrid decode): one kernel with the arithmetic of FlashInfer's CuTe-DSL
 MXFP8QuantizeSwizzledKernel (block max of the BF16 magnitudes, times fp32(1/448), UE8M0 rounded up, power-of-two
 inverse scale, clamp to +-448, cvt.rn.satfinite to E4M3, 128x4-swizzled scales with the padding rows zeroed), laid
 out for decode rows: eight values per thread, four threads per 32-value block, a grid over the real rows. The
