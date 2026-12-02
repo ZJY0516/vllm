@@ -11,6 +11,8 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
 
+from vllm import envs
+
 from ..common.host import fake, layout, stream, to_cute
 from ..common.policy import batch_table, low_latency
 from . import fused_ws, specialized
@@ -121,8 +123,13 @@ FUSED_WS_ITEMS = 192
 # per-item math as a prep and a scan kernel, every output bitwise equal), the
 # global-block variant at SPLIT_GLOBAL_ITEMS. B300 serving, FP32 state and conv,
 # q6, 4 replayed, us per layer KdaFusedWS / KdaSplitWS: TP8 R28 30.9 / 24.5, R40
-# 41.3 / 30.5, R48 42.2 / 32.9, R64 56.8 / 43.1.
-KDA_SPLIT = os.environ.get("K31_KDA_SPLIT") == "1"
+# 41.3 / 30.5, R48 42.2 / 32.9, R64 56.8 / 43.1. Default on under
+# VLLM_KIMI_K3_HYBRID_EP_MOE (GB300 hybrid TP8 x DCP8 groups: R16 / R20 / R24 16.3 /
+# 16.5 / 17.9 us per layer), off elsewhere; set it to override.
+KDA_SPLIT = (
+    os.environ.get("K31_KDA_SPLIT", "1" if envs.VLLM_KIMI_K3_HYBRID_EP_MOE else "0")
+    == "1"
+)
 SPLIT_GLOBAL_ITEMS = range(577, 901)
 _split_workspaces: dict = {}
 

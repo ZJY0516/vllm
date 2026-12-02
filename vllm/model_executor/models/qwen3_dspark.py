@@ -411,12 +411,17 @@ _S31_LOW_LATENCY = (
     "K31_DRF_ACT",
     "K31_DRF_ATTN",
 )
+# With VLLM_KIMI_K3_HYBRID_EP_MOE (hybrid decode), the context projection, Markov
+# sampling, decode GEMM and all-reduce + RMSNorm levers are on by default.
+_S31_HYBRID = ("K31_S31FC", "K31_S31MK", "K31_S31DG", "K31_S31AR")
 
 
 def _s31_on(name: str) -> bool:
     import vllm.envs as envs
 
-    on = name in _S31_LOW_LATENCY and envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
+    on = (name in _S31_LOW_LATENCY and envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE) or (
+        name in _S31_HYBRID and envs.VLLM_KIMI_K3_HYBRID_EP_MOE
+    )
     return os.environ.get(name, "1" if on else "0") not in ("", "0")
 
 
