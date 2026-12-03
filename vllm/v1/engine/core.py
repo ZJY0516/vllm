@@ -53,6 +53,7 @@ from vllm.utils.gc_utils import (
 )
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.utils.network_utils import make_zmq_socket
+from vllm.utils.straggler import get_straggler_monitor
 from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
@@ -1929,13 +1930,14 @@ class EngineCoreProc(EngineCore):
         """Called only when there are unfinished local requests."""
         get_watch_dog().feed()
 
-        # Step the engine core.
-        outputs, model_executed = self.step_fn()
-        # Put EngineCoreOutputs into the output queue.
-        for output in outputs.items() if outputs else ():
-            self.output_queue.put_nowait(output)
-        # Post-step hook.
-        self.post_step(model_executed)
+        with get_straggler_monitor().phase("engine:step"):
+            # Step the engine core.
+            outputs, model_executed = self.step_fn()
+            # Put EngineCoreOutputs into the output queue.
+            for output in outputs.items() if outputs else ():
+                self.output_queue.put_nowait(output)
+            # Post-step hook.
+            self.post_step(model_executed)
 
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
@@ -2026,7 +2028,8 @@ class EngineCoreProc(EngineCore):
                 elif stop_on_add:
                     # A new request could use the free batch slot, so keep
                     # checking, but without holding the GIL.
-                    time.sleep(_INPUT_POLL_INTERVAL_S)
+                    with get_straggler_monitor().wait_peer():
+                        time.sleep(_INPUT_POLL_INTERVAL_S)
                 else:
                     # Long-running step: stop busy-looping and block until the
                     # output arrives. Later inputs are handled after the step.
@@ -2914,6 +2917,7 @@ class DPEngineCoreProc(EngineCoreProc):
                 # Increment wave count and reset step counter.
                 self.current_wave += 1
                 self.step_counter = 0
+                get_straggler_monitor().reset_dp_sync("dp_state_sync")
             elif (
                 not was_running
                 and self.has_coordinator

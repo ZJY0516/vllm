@@ -111,6 +111,7 @@ from vllm.utils.mem_utils import (
     format_gib,
     memory_profiling,
 )
+from vllm.utils.straggler import get_straggler_monitor
 from vllm.utils.torch_utils import set_random_seed, set_torch_threads_for_runtime
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
@@ -1529,14 +1530,16 @@ class Worker(WorkerBase):
         # Wait for the previous step's sends so this forward pass cannot
         # overwrite buffers they are still reading.
         if self._pp_send_work:
-            for handle in self._pp_send_work:
-                handle.wait()
+            with get_straggler_monitor().wait_peer():
+                for handle in self._pp_send_work:
+                    handle.wait()
             self._pp_send_work = []
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
         if forward_pass and self._pp_transport and not get_pp_group().is_first_rank:
-            intermediate_tensors = self._pp_transport.recv(get_pp_group())
+            with get_straggler_monitor().wait_peer():
+                intermediate_tensors = self._pp_transport.recv(get_pp_group())
         elif forward_pass and not get_pp_group().is_first_rank:
             tensor_dict, comm_handles, comm_postprocess = (
                 get_pp_group().irecv_tensor_dict(

@@ -14,14 +14,27 @@ def test_watchdog_config_defaults():
     assert config.timeout == 300
     assert config.check_interval == 10
     assert config.dump_dir == ""
+    assert config.slow_step_threshold_ms == 0.0
+    assert config.slow_step_cooldown_s == 10.0
+    assert config.straggler_summary_interval_s == 60.0
 
 
 def test_watchdog_config_custom_values():
     """Verify non-default watchdog parameters are honored."""
-    config = WatchdogConfig(timeout=60, check_interval=5, dump_dir="/tmp/dumps")
+    config = WatchdogConfig(
+        timeout=60,
+        check_interval=5,
+        dump_dir="/tmp/dumps",
+        slow_step_threshold_ms=10.0,
+        slow_step_cooldown_s=5.0,
+        straggler_summary_interval_s=30.0,
+    )
     assert config.timeout == 60
     assert config.check_interval == 5
     assert config.dump_dir == "/tmp/dumps"
+    assert config.slow_step_threshold_ms == 10.0
+    assert config.slow_step_cooldown_s == 5.0
+    assert config.straggler_summary_interval_s == 30.0
 
 
 @pytest.mark.parametrize(
@@ -31,10 +44,18 @@ def test_watchdog_config_custom_values():
         {"timeout": -1},
         {"check_interval": 0},
         {"check_interval": -1},
+        {"slow_step_threshold_ms": -1.0},
+        {"slow_step_threshold_ms": float("nan")},
+        {"slow_step_threshold_ms": float("inf")},
+        {"slow_step_cooldown_s": 0.0},
+        {"slow_step_cooldown_s": -5.0},
+        {"slow_step_cooldown_s": float("inf")},
+        {"straggler_summary_interval_s": -1.0},
+        {"straggler_summary_interval_s": float("nan")},
     ],
 )
 def test_watchdog_config_rejects_non_positive_values(kwargs):
-    """Verify timeout and check_interval must be greater than zero."""
+    """Verify timeout, check_interval, and straggler bounds are validated."""
     with pytest.raises(ValidationError):
         WatchdogConfig(**kwargs)
 
