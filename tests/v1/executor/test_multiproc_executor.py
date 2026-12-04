@@ -173,3 +173,97 @@ def test_execute_worker_rpc_feeds_watchdog():
         worker_proc._execute_worker_rpc(("ok", (), {}, None))
 
     assert calls == ["feed", "rpc", "feed"]
+
+
+def test_step_rpc_stamps_timestamp_and_flags_local_late_start():
+    """Step RPCs carry an enqueue timestamp when slow-step tracking is enabled,
+    and local workers flag late starts while remote workers ignore clock skew."""
+    enqueued: list[tuple[Any, ...]] = []
+    executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.is_failed = False
+    executor.output_rank = 0
+    executor._slow_step_enabled = True
+    executor.futures_queue = deque()
+    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=enqueued.append)
+    executor.response_mqs = [
+        SimpleNamespace(
+            dequeue=lambda timeout=None: (WorkerProc.ResponseStatus.SUCCESS, None)
+        )
+    ]
+
+    executor.collective_rpc("execute_model", unique_reply_rank=0)
+    executor.collective_rpc("load_model", unique_reply_rank=0)
+    assert len(enqueued[0]) == 5 and isinstance(enqueued[0][4], float)
+    assert len(enqueued[1]) == 4  # Non-step RPC stays 4-tuple.
+
+    worker_proc: Any = WorkerProc.__new__(WorkerProc)
+    worker_proc.rank = 0
+    worker_proc.worker = SimpleNamespace(execute_model=lambda: "ok")
+    worker_proc.handle_output = lambda output: None
+    straggler = MagicMock()
+
+    # Local reader with 25ms lag triggers record_late_start.
+    worker_proc.rpc_broadcast_mq = SimpleNamespace(is_local_reader=True)
+    stale_ts = enqueued[0][4] - 0.025
+    with patch(
+        "vllm.v1.executor.multiproc_executor.get_straggler_monitor",
+        return_value=straggler,
+    ):
+        worker_proc._execute_worker_rpc(("execute_model", (), {}, 0, stale_ts))
+    straggler.record_late_start.assert_called_once()
+    assert straggler.record_late_start.call_args[0][0] == "execute_model"
+    assert straggler.record_late_start.call_args[0][1] >= 25.0
+    straggler.phase.assert_called_once_with("rpc:execute_model")
+
+    # Remote reader must not compare cross-node monotonic clocks.
+    straggler.reset_mock()
+    worker_proc.rpc_broadcast_mq = SimpleNamespace(is_local_reader=False)
+    with patch(
+        "vllm.v1.executor.multiproc_executor.get_straggler_monitor",
+        return_value=straggler,
+    ):
+        worker_proc._execute_worker_rpc(("execute_model", (), {}, 0, stale_ts))
+    straggler.record_late_start.assert_not_called()
+
+
+def test_worker_busy_loop_marks_poll_kv_transfers_phase():
+    """poll_kv_transfers runs inside a straggler phase so stalled KV polling is
+    captured live."""
+    polled = [False]
+
+    def next_poll():
+        return 0.0 if not polled[0] else None
+
+    def poll():
+        polled[0] = True
+
+    class _FakeQueue:
+        shutting_down = False
+
+        def spin_until_readable(self, pending, deadline):
+            pass
+
+        def readable(self):
+            return False
+
+        def dequeue(self, *, indefinite: bool):
+            raise _ExitWorkerLoop
+
+    worker_proc: Any = WorkerProc.__new__(WorkerProc)
+    worker_proc.rpc_broadcast_mq = _FakeQueue()
+    worker_proc.rank = 0
+    worker_proc.worker = SimpleNamespace(
+        next_kv_transfer_poll_time=next_poll,
+        poll_kv_transfers=poll,
+    )
+    straggler = MagicMock()
+    with (
+        patch(
+            "vllm.v1.executor.multiproc_executor.get_straggler_monitor",
+            return_value=straggler,
+        ),
+        pytest.raises(_ExitWorkerLoop),
+    ):
+        worker_proc.worker_busy_loop()
+
+    straggler.phase.assert_called_once_with("poll_kv_transfers")

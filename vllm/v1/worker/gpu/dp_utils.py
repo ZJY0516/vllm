@@ -11,6 +11,7 @@ from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.fault_tolerance import ft_tp_barrier_required
 from vllm.distributed.parallel_state import get_dp_group, get_tp_group
+from vllm.utils.straggler import get_straggler_monitor
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
@@ -74,26 +75,39 @@ def sync_cudagraph_and_dp_padding(
     tensor[4][dp_rank] = int(allow_ubatching)
     tensor[5][dp_rank] = num_reqs
     tensor[6][dp_rank] = int(allow_skip_drafts)
+    dp_sync = None
     if should_skip_dp_coordination():
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
-        get_dp_group().cpu_all_reduce_(tensor)
+        dp_sync = get_straggler_monitor().run_dp_sync(
+            "dp_step_sync",
+            tensor,
+            dp_rank=dp_rank,
+            all_reduce=get_dp_group().cpu_all_reduce_,
+            auto_report=False,
+        )
 
     # Full width, dead slots included: returned in DPSyncState, whose
     # consumers index it by original dp_rank.
     num_tokens_across_dp_full = tensor[0]
 
+    live_ranks: list[int] | None = None
     if parallel_config is not None and parallel_config.enable_fault_tolerance:
         # Per-step barrier over the TP cpu group: a faulted sibling stops
         # arriving, so survivors fail here on the host instead of leaving
         # an orphaned TP collective running on device.
         if ft_tp_barrier_required(parallel_config):
-            dist.barrier(group=get_tp_group().cpu_group)
+            with get_straggler_monitor().wait_peer():
+                dist.barrier(group=get_tp_group().cpu_group)
 
         if dead_dp_ranks := get_dp_group().dead_dp_ranks:
             # Drop the failed ranks' columns so the min / all(==1) agreements
             # below only see ranks that are still running.
-            tensor = tensor[:, [r for r in range(dp_size) if r not in dead_dp_ranks]]
+            live_ranks = [r for r in range(dp_size) if r not in dead_dp_ranks]
+            tensor = tensor[:, live_ranks]
+
+    if dp_sync is not None:
+        dp_sync.report(live_ranks=live_ranks, num_tokens=tensor[0])
 
     # With dead DP ranks (FT), the dead ranks' columns were dropped above:
     # dim 1 (per-rank) of these rows covers live ranks only.

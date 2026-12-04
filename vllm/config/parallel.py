@@ -20,6 +20,7 @@ from vllm.distributed.utils import cpu_all_reduce_
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.utils.network_utils import get_open_ports_list
+from vllm.utils.straggler import get_straggler_monitor
 
 if TYPE_CHECKING:
     from ray.runtime_env import RuntimeEnv
@@ -1112,8 +1113,20 @@ class ParallelConfig:
         tensor = torch.tensor(
             [int(has_unfinished), int(pending_pause)], dtype=torch.int32, device="cpu"
         )
-        cpu_all_reduce_(tensor, dp_group, timeout=self.cpu_distributed_timeout)
         dp_size = dp_group.size()
+        monitor = get_straggler_monitor()
+        if dp_size > 1 and monitor.enabled:
+            monitor.run_dp_sync(
+                "dp_state_sync",
+                tensor,
+                dp_rank=dp_group.rank(),
+                dp_size=dp_size,
+                all_reduce=lambda t: cpu_all_reduce_(
+                    t, dp_group, timeout=self.cpu_distributed_timeout
+                ),
+            )
+        else:
+            cpu_all_reduce_(tensor, dp_group, timeout=self.cpu_distributed_timeout)
         pause_count = tensor[1].item()
         has_unfinished_global = tensor[0].item() > 0 or pause_count % dp_size != 0
         return has_unfinished_global, pause_count == dp_size

@@ -12,7 +12,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable, Sequence, Sized
 from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
@@ -55,6 +55,7 @@ from vllm.utils.network_utils import (
     get_open_port,
 )
 from vllm.utils.ompmultiprocessing import OMPProcessManager
+from vllm.utils.straggler import get_straggler_monitor
 from vllm.utils.system_utils import (
     _maybe_force_spawn,
     decorate_logs,
@@ -80,6 +81,18 @@ from vllm.v1.outputs import (
 from vllm.v1.worker.worker_base import WorkerWrapperBase
 
 logger = init_logger(__name__)
+
+# Step-path worker RPC methods eligible for slow-step and late-start tracking.
+# Init/control RPCs (e.g. load_model, capture_model, sleep) are excluded so
+# startup and lifecycle operations do not trigger straggler alerts.
+_STEP_RPC_METHODS = frozenset(
+    {
+        "execute_model",
+        "sample_tokens",
+        "execute_dummy_batch",
+        "take_draft_token_ids",
+    }
+)
 
 
 class ExceptionWithKVConnectorOutput(Exception):
@@ -149,9 +162,13 @@ class FutureWrapper(Future):
 
 class MultiprocExecutor(Executor):
     supports_pp: bool = True
+    _slow_step_enabled: bool = False
 
     def __init__(self, vllm_config: VllmConfig, monitor_workers: bool = True):
         self.monitor_workers = monitor_workers
+        self._slow_step_enabled = (
+            vllm_config.watchdog_config.slow_step_threshold_ms > 0.0
+        )
         super().__init__(vllm_config)
 
     def _init_executor(self) -> None:
@@ -514,7 +531,10 @@ class MultiprocExecutor(Executor):
             send_method = method
         else:
             send_method = cloudpickle.dumps(method, protocol=pickle.HIGHEST_PROTOCOL)
-        self.rpc_broadcast_mq.enqueue((send_method, args, kwargs, output_rank))
+        rpc_payload: tuple[Any, ...] = (send_method, args, kwargs, output_rank)
+        if self._slow_step_enabled and send_method in _STEP_RPC_METHODS:
+            rpc_payload = (*rpc_payload, time.monotonic())
+        self.rpc_broadcast_mq.enqueue(rpc_payload)
 
         response_mqs: Sequence[MessageQueue] = self.response_mqs
         if output_rank is not None:
@@ -523,13 +543,15 @@ class MultiprocExecutor(Executor):
         def get_response():
             responses = []
             has_failure = False
+            straggler = get_straggler_monitor()
 
             for mq in response_mqs:
                 dequeue_timeout = (
                     None if deadline is None else max(0.0, deadline - time.monotonic())
                 )
                 try:
-                    status, result = mq.dequeue(timeout=dequeue_timeout)
+                    with straggler.wait_peer():
+                        status, result = mq.dequeue(timeout=dequeue_timeout)
                 except TimeoutError as e:
                     raise TimeoutError(f"RPC call to {method} timed out.") from e
 
@@ -575,9 +597,11 @@ class MultiprocExecutor(Executor):
             return responses[0] if output_rank is not None else responses
 
         def wait_for_response(pending: Sized, deadline: float) -> None:
+            straggler = get_straggler_monitor()
             for mq in response_mqs:
                 if not mq.readable():
-                    mq.spin_until_readable(pending, deadline)
+                    with straggler.wait_peer():
+                        mq.spin_until_readable(pending, deadline)
                     return
 
         future = FutureWrapper(
@@ -1192,6 +1216,7 @@ class WorkerProc:
         """Main busy loop for Multiprocessing Workers."""
         rpc_mq = self.rpc_broadcast_mq
         watch_dog = get_watch_dog()
+        straggler = get_straggler_monitor()
         assert rpc_mq is not None
         while True:
             # Poll for finished KV transfers until the next RPC arrives.
@@ -1200,7 +1225,8 @@ class WorkerProc:
                 if rpc_mq.shutting_down or rpc_mq.readable():
                     break
                 watch_dog.feed()
-                self.worker.poll_kv_transfers()
+                with straggler.phase("poll_kv_transfers"):
+                    self.worker.poll_kv_transfers()
             with watch_dog.disable():
                 rpc_request = rpc_mq.dequeue(indefinite=True)
             self._execute_worker_rpc(rpc_request)
@@ -1208,10 +1234,11 @@ class WorkerProc:
 
     def _execute_worker_rpc(
         self,
-        rpc_request: tuple[str | bytes, tuple[Any, ...], dict[str, Any], int | None],
+        rpc_request: tuple[Any, ...],
     ) -> None:
         """Execute one RPC in a separate frame from the dequeue loop."""
-        method, args, kwargs, output_rank = rpc_request
+        method, args, kwargs, output_rank, *extra = rpc_request
+        enqueue_ts: float | None = extra[0] if extra else None
         try:
             if isinstance(method, str):
                 func = getattr(self.worker, method)
@@ -1220,7 +1247,20 @@ class WorkerProc:
 
             watchdog = get_watch_dog()
             watchdog.feed()
-            output = func(*args, **kwargs)
+            straggler = get_straggler_monitor()
+            is_step_rpc = isinstance(method, str) and method in _STEP_RPC_METHODS
+            if (
+                is_step_rpc
+                and enqueue_ts is not None
+                and self.rpc_broadcast_mq is not None
+                and self.rpc_broadcast_mq.is_local_reader
+            ):
+                straggler.record_late_start(
+                    method, (time.monotonic() - enqueue_ts) * 1000.0
+                )
+
+            with straggler.phase(f"rpc:{method}") if is_step_rpc else nullcontext():
+                output = func(*args, **kwargs)
             # Feed again: the RPC itself may run close to the watchdog
             # timeout, so the pre-call feed can go stale while the result
             # is serialized/enqueued in handle_output().

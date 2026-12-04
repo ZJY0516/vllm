@@ -618,6 +618,10 @@ class MessageQueue:
         )
         finalizer.atexit = False  # type: ignore[misc]
 
+    @property
+    def is_local_reader(self) -> bool:
+        return self._is_local_reader
+
     def export_handle(self) -> Handle:
         return self.handle
 

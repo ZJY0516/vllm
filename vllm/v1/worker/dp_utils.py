@@ -11,6 +11,7 @@ from vllm.config import ParallelConfig
 from vllm.distributed.parallel_state import get_dp_group
 from vllm.logger import init_logger
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.straggler import get_straggler_monitor
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.worker.ubatch_utils import (
     check_ubatch_thresholds,
@@ -72,7 +73,8 @@ def _run_ar(
     tensor_cpu[2][dp_rank] = 1 if should_ubatch else 0
     tensor_cpu[3][dp_rank] = cudagraph_mode
     tensor = tensor_cpu.to(device, non_blocking=True)
-    dist.all_reduce(tensor, group=group)
+    with get_straggler_monitor().wait_peer():
+        dist.all_reduce(tensor, group=group)
     return tensor
 
 
