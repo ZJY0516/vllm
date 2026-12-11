@@ -35,7 +35,9 @@ from vllm.config import (
 from vllm.config.attention import HiSparseConfig
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_planning import (
+    _get_kv_cache_bytes_per_block,
     can_share_block_table,
     check_enough_kv_cache_memory,
     estimate_max_model_len,
@@ -2538,3 +2540,81 @@ def test_shrink_kv_cache_configs_leaves_host_resident_tensors():
     assert config.num_blocks == 10
     assert config.kv_cache_tensors[0] == host_tensor
     assert config.kv_cache_tensors[1].size == 2 * spec.page_size_bytes * 10
+
+
+@pytest.mark.parametrize("compressed_key_size", [128, 4])
+@pytest.mark.parametrize("replicated", [True, False])
+@pytest.mark.parametrize("conv_shape", [(3, 96), (4, 512)])
+def test_ple_state_shares_a_gdn_group(compressed_key_size, replicated, conv_shape):
+    vllm_config = VllmConfig()
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    block_size = 16
+    attn = AttentionSpec(
+        block_size=block_size, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    compressed_key = MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=compressed_key_size,
+        dtype=torch.uint8,
+    )
+    page = attn.page_size_bytes
+    gdn = MambaSpec(
+        block_size=block_size,
+        shapes=(conv_shape, (4, 16, 16)),
+        dtypes=(torch.bfloat16, torch.float32),
+        page_size_padded=page,
+    )
+    ple = MambaSpec(
+        block_size=block_size,
+        shapes=((9, 64),),
+        dtypes=(torch.bfloat16,),
+        page_size_padded=page,
+        mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
+        tp_replicated=replicated,
+    )
+    # Qwen3.8's pattern: 3 GDN layers per QSA layer (KV and compressed keys),
+    # PLE on layer 1. The mixed page sizes pack every block.
+    specs = {}
+    for i in range(48):
+        if i % 4 == 3:
+            specs[f"model.layers.{i}.attn"] = full_layer(attn)
+            specs[f"model.layers.{i}.indexer"] = full_layer(compressed_key)
+        else:
+            specs[f"model.layers.{i}.gdn"] = mamba_layer(gdn, mamba_cache_mode="align")
+    baseline = get_kv_cache_groups(vllm_config, specs)
+    specs["model.layers.1.ple"] = mamba_layer(ple, mamba_cache_mode="align")
+    groups = get_kv_cache_groups(vllm_config, specs)
+
+    assert sorted(len(g.layer_names) for g in groups) == [12, 12, 13, 24]
+    ple_group = next(g for g in groups if "model.layers.1.ple" in g.layer_names)
+    assert ple_group.kv_cache_specs["model.layers.1.ple"].page_size_bytes == (
+        ple.real_page_size_bytes
+    )
+    widened = _get_kv_cache_bytes_per_block(
+        groups, KVCacheLayout.BLHNC
+    ) - _get_kv_cache_bytes_per_block(baseline, KVCacheLayout.BLHNC)
+    assert 0 <= widened <= ple.real_page_size_bytes
+    assert ple_group.page_size_bytes == (
+        12 * gdn.real_page_size_bytes + ple.real_page_size_bytes
+    )
+    room = 12 * (page + compressed_key.page_size_bytes - gdn.real_page_size_bytes)
+    assert widened == max(0, ple.real_page_size_bytes - room)
+
+
+@pytest.mark.parametrize(("layout", "mode"), [("BLHNC", "none"), ("LBHNC", "align")])
+def test_replicated_state_preserves_page_padding(layout, mode):
+    config = VllmConfig()
+    config.cache_config.kv_cache_layout = layout
+    state = MambaSpec(block_size=16, shapes=((16,),), dtypes=(torch.float32,))
+    replicated = replace(state, tp_replicated=True, page_size_padded=128)
+    specs = {
+        "sharded": mamba_layer(state, mamba_cache_mode="align"),
+        "replicated": mamba_layer(replicated, mamba_cache_mode=mode),
+    }
+    groups = get_kv_cache_groups(config, specs)
+    if mode == "none":
+        assert [g.layer_names for g in groups] == [["sharded"], ["replicated"]]
+    else:
+        assert [g.layer_names for g in groups] == [["sharded", "replicated"]]
+    assert groups[-1].kv_cache_specs["replicated"].page_size_bytes == 128

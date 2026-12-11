@@ -1958,7 +1958,6 @@ class MambaManager(SingleTypeKVCacheManager):
         return (
             len({spec.page_size_bytes for spec in mamba_specs}) == 1
             and len({spec.state_alignment for spec in mamba_specs}) == 1
-            and len({spec.tp_replicated for spec in mamba_specs}) == 1
         )
 
     @classmethod
