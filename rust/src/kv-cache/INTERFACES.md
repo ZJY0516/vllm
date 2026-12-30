@@ -58,7 +58,7 @@ pub enum TableError {
 }
 
 impl BlockPool {
-    pub fn new(ids: &[BlockId]) -> Self;
+    pub fn new(num_blocks: usize) -> Self;
     pub fn new_table(&self) -> BlockTable;
     pub fn block(&self, id: BlockId) -> Option<&Block>;
     pub fn num_free(&self) -> usize;
@@ -87,9 +87,12 @@ impl BlockPool {
 }
 ```
 
-`new` 对输入编号去重，所有块初始空闲且无缓存键。`block` 对未知编号返回
-`None`，`is_free` 返回 `false`。对池内编号，`is_free` 等价于 `ref_cnt == 0`。
-`new_table` 创建属于本池的空表。
+`new(num_blocks)` 只接收物理块数量。池为每个块分配池内唯一的 `BlockId`，
+编号可以不连续。调用方通过块表读取实际编号。所有块初始空闲且无缓存键，
+`num_free() == num_blocks`。`new(0)` 创建空池。
+
+`new_table` 创建属于本池的空表。对池内编号，`is_free` 等价于 `ref_cnt == 0`。
+对未知编号，`block` 返回 `None`，`is_free` 返回 `false`。
 
 ### 前缀匹配与发布
 
@@ -168,7 +171,9 @@ fn infer(pool: &mut BlockPool, key: &CacheKey) {
 ### 拷贝尚未完成时请求结束
 
 ```rust
-fn copy(pool: &mut BlockPool, key: CacheKey) {
+fn copy(key: CacheKey) {
+    let mut pool = BlockPool::new(1);
+    assert_eq!(pool.num_free(), 1);
     let mut request = pool.new_table();
     let mut pending = pool.new_table();
     pool.bind(&mut request, 0, &[], 1).unwrap();
