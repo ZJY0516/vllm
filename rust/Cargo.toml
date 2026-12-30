@@ -6,6 +6,7 @@ members = [
     "src/chat",
     "src/cmd",
     "src/engine-core-client",
+    "src/kv-cache",
     "src/llm",
     "src/managed-engine",
     "src/metrics",
@@ -176,6 +177,7 @@ vllm-shm-object-storage = { path = "src/shm-object-storage" }
 vllm-text = { path = "src/text" }
 vllm-tokenizer = { path = "src/tokenizer" }
 vllm-tracing = { path = "src/tracing" }
+vstd = "=0.0.0-2026-12-20-0236"
 winnow = { version = "1.0.2", features = ["simd"] }
 xgrammar-structural-tag = "0.5.1"
 zeromq = { version = "0.7.0", default-features = false, features = [
