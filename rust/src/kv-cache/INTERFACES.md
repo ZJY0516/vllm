@@ -1,179 +1,198 @@
 # KV Cache 的 Rust 接口评审稿
 
-单线程下，调用方只接触三个核心类型。下文省略方法体。
-`BlockId` 是池内物理编号，`CacheKey` 由前缀哈希和缓存组标识组成。
-
-| 类型 | 职责 | 调用方的操作 |
-| --- | --- | --- |
-| `Block` | 持有物理块的一份共享所有权 | 读取编号、哈希和引用计数，克隆或释放 |
-| `BlockTable` | 保存一个请求在一个组内的逻辑位置映射 | 借用、替换、取走 |
-| `BlockPool` | 管理物理块的分配、归还和缓存复用 | 分配新块、探测、命中、发布、驱逐 |
-
-## 两个请求和一次拷贝
-
-假设池里只有一个物理块。请求 A 写好 KV 后发布前缀键，请求 B 共享这份数据。
-拷贝任务还要在两个请求结束后读取这个块。
-
-```rust
-fn example(pool: &mut BlockPool, key: CacheKey) -> Result<(), Block> {
-    let mut a = pool.new_table();
-    let mut b = pool.new_table();
-
-    let block = pool.allocate().expect("one free block");
-    let id = block.id();
-    assert!(block.hash().is_none());
-    assert_eq!(block.ref_cnt(), 1);
-    assert!(a.replace(0, block)?.is_none());
-
-    let source = a.get(0).unwrap();
-    // KV 写入完成后发布。
-    assert!(pool.publish(key, source));
-    let published = source.hash().unwrap();
-    assert!(b.replace(3, source.clone())?.is_none());
-    let pending_copy = source.clone();
-    assert_eq!(source.ref_cnt(), 3);
-
-    drop(a);
-    drop(b);
-    assert_eq!(pending_copy.ref_cnt(), 1);
-    assert_eq!(pool.num_free(), 0);
-
-    drop(pending_copy);
-    assert!(pool.is_free(id));
-    assert!(pool.lookup(&published).any(|candidate| candidate == id));
-    assert!(pool.is_free(id));
-    Ok(())
-}
-```
-
-移入 A 后有一份引用，B 和拷贝任务各增加一份。销毁两张表后，拷贝任务仍持有
-最后一份引用。任务完成时释放它，块才归还给池。此时仍能查到前缀，查询不占用块。
+调度器在单线程上管理块。每个物理块只有一条 `Block` 记录，归 `BlockPool` 所有。
+每个请求的每个 KV 缓存组使用一张 `BlockTable`，按逻辑块号保存物理编号。
+**每绑定一个位置，池就给对应块的 `ref_cnt` 加一。每解除一个绑定，就减一。**
 
 ## 1. Block
 
 ```rust
-impl Clone for Block {
-    fn clone(&self) -> Self;
+pub struct Block {
+    id: BlockId,
+    hash: Option<CacheKey>,
+    ref_cnt: usize,
 }
 
 impl Block {
-    fn id(&self) -> BlockId;
-    fn hash(&self) -> Option<CacheKey>;
-    fn ref_cnt(&self) -> usize;
+    pub fn id(&self) -> BlockId;
+    pub fn hash(&self) -> Option<&CacheKey>;
+    pub fn ref_cnt(&self) -> usize;
 }
 ```
 
-- `id()` 返回池内编号。编号可以重复分配，复制编号不会延长块的寿命。
-- `hash()` 返回当前发布的主缓存键。新分配或已驱逐的块返回 `None`。
-  所有共享同一物理块的 `Block` 都能看到发布和驱逐的结果。
-- `ref_cnt()` 返回本次占用中存活的 `Block` 数量，包括表中和临时持有的块。
-  `clone()` 增加一份，`drop` 或离开作用域释放一份。移动和借用不改变计数。
+- `id` 是池内物理编号。复制编号、查询块或将编号发给 GPU 都不改变计数。
+- `hash` 是已发布的主缓存键，包含前缀哈希和缓存组标识。新块初始为 `None`。
+- `ref_cnt` 统计所有表中指向该块的非空位置，包括异步任务保留的位置。
+  同一块出现在两个位置就计两次。前缀索引不计入其中。
 
-只有池可以发起一次新的占用。`Block` 实现 `Clone`，不实现 `Copy`。
-克隆共享同一块 KV 数据。最后一份 `Block` 释放时，物理块归还给来源池。
-
-### 内部表示
-
-`Block` 的私有字段为 `inner: Rc<BlockInner>`。`ref_cnt()` 直接读取
-`Rc::strong_count(&self.inner)`，无需单独维护计数器。
-池用 `Weak<BlockInner>` 查找活跃的占用，缓存索引不增加引用计数。
-`BlockInner::drop` 负责归还物理块，每次占用只归还一次。
-
-池按物理编号保留缓存键，`BlockInner` 可访问这份共享元数据。这样即使计数
-降到零，前缀匹配仍能找到该块。`Block` 无需长期借用 `&BlockPool`。
+池只向调用方借出 `&Block`。物理块空闲时记录依然存在，可以读到零计数和缓存键。
 
 ## 2. BlockTable
 
 ```rust
 impl BlockTable {
-    fn get(&self, index: usize) -> Option<&Block>;
-    fn replace(&mut self, index: usize, block: Block) -> Result<Option<Block>, Block>;
-    fn take(&mut self, index: usize) -> Option<Block>;
+    pub fn len(&self) -> usize;
+    pub fn get(&self, index: usize) -> Option<BlockId>;
+    pub fn slots(&self) -> &[Option<BlockId>];
 }
 ```
 
-调用方按请求和组找到表，表内只使用逻辑下标。每张表由来源池创建。
+表内部保存 `Vec<Option<BlockId>>` 和来源池标识。表不支持克隆或直接写入。
+`len()` 包含空洞，`get` 对空洞和越界都返回 `None`。`slots()` 供上层按逻辑顺序
+导出物理编号，滑动窗口移除旧块后其余位置保持不变。
 
-| 操作 | 返回值和所有权 |
-| --- | --- |
-| `get(i)` | 借用已有块，不增加计数。空洞或未设置的位置返回 `None` |
-| `replace(i, block)` | 移入新块并返回旧块。空位置返回 `Ok(None)` |
-| 跨池替换 | 返回 `Err(block)`，调用方拿回传入的块，表保持原样 |
-| `take(i)` | 移出原块并留下空洞。位置为空时返回 `None` |
-| 销毁表 | 释放表内持有的所有块 |
-
-`get` 返回 `&Block`，因此调用方既能直接读取编号，也能显式克隆给另一个
-请求。`take` 和 `replace` 返回的旧块可以继续交给异步任务。
-
-替换已有位置时，先申请新块。即使原位置独占旧块，满池时也保留原绑定。
-
-```rust
-fn replace_fresh(
-    pool: &mut BlockPool, table: &mut BlockTable, index: usize,
-) -> Result<bool, Block> {
-    let Some(next) = pool.allocate() else { return Ok(false) };
-    let previous = table.replace(index, next)?;
-    drop(previous);
-    Ok(true)
-}
-```
+请求管理器持有表。请求完成、抢占或取消时，调用方必须先用 `pool.truncate(table, 0)`
+释放全部绑定。直接丢弃非空表会漏减计数。异步任务可以用一张独立的表保留读到的块，
+任务完成后同样清空。这样所有引用都有可查的来源。
 
 ## 3. BlockPool
 
 ```rust
-impl BlockPool {
-    fn new(ids: &[BlockId]) -> Self;
-    fn new_table(&self) -> BlockTable;
-    fn num_free(&self) -> usize;
-    fn is_free(&self, id: BlockId) -> bool;
+#[derive(Debug)]
+pub enum TableError {
+    StaleHit,
+    NoCapacity,
+    ForeignTable,
+    InvalidRange,
+    Overflow,
+}
 
-    fn allocate(&mut self) -> Option<Block>;
-    fn lookup(&self, key: &CacheKey) -> impl Iterator<Item = BlockId> + '_;
-    fn acquire_cached(
-        &mut self, key: &CacheKey, exclude: Option<BlockId>,
-    ) -> Option<Block>;
-    fn publish(&mut self, key: CacheKey, source: &Block) -> bool;
-    fn evict(&mut self, id: BlockId);
+impl BlockPool {
+    pub fn new(ids: &[BlockId]) -> Self;
+    pub fn new_table(&self) -> BlockTable;
+    pub fn block(&self, id: BlockId) -> Option<&Block>;
+    pub fn num_free(&self) -> usize;
+    pub fn is_free(&self, id: BlockId) -> bool;
+
+    pub fn lookup(&self, key: &CacheKey) -> impl Iterator<Item = BlockId> + '_;
+    pub fn publish(&mut self, table: &BlockTable, index: usize, key: CacheKey) -> bool;
+    pub fn evict(&mut self, id: BlockId);
+
+    pub fn bind(
+        &mut self,
+        table: &mut BlockTable,
+        start: usize,
+        hits: &[(&CacheKey, BlockId)],
+        fresh: usize,
+    ) -> Result<(), TableError>;
+    pub fn share(
+        &mut self, src: &BlockTable, range: Range<usize>, dst: &mut BlockTable,
+    ) -> Result<(), TableError>;
+    pub fn release(
+        &mut self, table: &mut BlockTable, range: Range<usize>,
+    ) -> Result<(), TableError>;
+    pub fn truncate(
+        &mut self, table: &mut BlockTable, len: usize,
+    ) -> Result<(), TableError>;
 }
 ```
 
-- `new` 接收初始空闲的物理编号，重复编号只计一次。`num_free` 统计所有空闲块，
-  包括仍有缓存键的块。`is_free` 对未知编号返回 `false`。
-  `new_table` 创建空表，池不保存请求表。
-- 对池内编号，`is_free(id)` 返回 `true` 当且仅当引用计数为零。调用 `block.ref_cnt()` 时
-  至少有这份 `Block` 存活，因此只能通过池观察到块变为空闲。
-- `allocate` 为新内容选择空闲块，返回前清除该块的全部缓存键。
-  满池返回 `None`，已有绑定和缓存关系不变。
-- `lookup` 只探测当前副本，适合跨组前缀匹配。返回的编号不保留块。
-  `acquire_cached` 重新检查键，排除可选的当前块，从剩余副本中取得一个 `Block`。
-  没有合适副本才返回 `None`。
-- `publish` 借用已经就绪的块。首次发布的键成为 `hash()` 返回的主键。
-  后续发布的其他键作为别名，同样可以命中该块。一个键也可以指向多个副本。
-  重复发布同一配对幂等成功，跨池发布返回 `false` 且不改变状态。
-- `evict` 清除该编号的主键和所有别名，保留其他副本和已有的 `Block`。
-  未知编号或没有缓存键时不改变状态。
+`new` 对输入编号去重，所有块初始空闲且无缓存键。`block` 对未知编号返回
+`None`，`is_free` 返回 `false`。对池内编号，`is_free` 等价于 `ref_cnt == 0`。
+`new_table` 创建属于本池的空表。
 
-### 空闲块也能命中前缀
+### 前缀匹配与发布
 
-假设池里只有块 7。下表中的计数包括调用方持有的所有 `Block`。
+1. 调度器用 `lookup` 探测各组，确定共同可复用的前缀长度并选择副本。
+   探测不占用块。尚未调度的请求不会消耗空闲容量。
+2. `bind` 重新检查每个键是否仍指向选中的编号。编号可能已被其他请求复用。
+   匹配失效时返回 `StaleHit`，调用方重新探测。
+3. 上层确认 KV 已就绪且可以共享后，才对相应位置调用 `publish`。
+   第一个键写入 `hash`，其他键由池索引作为别名维护。重复发布同一配对幂等成功。
+   跨池或空位置返回 `false`。发布和查询均不改变计数。
+4. `evict` 清除指定块的主键和别名，保留其他副本及已有绑定。未知编号无影响。
 
-| 操作 | 引用计数 | `is_free(7)` | `lookup(K)` 能找到 7 吗 |
-| --- | --- | --- | --- |
-| 分配块 7，发布键 K | 1 | 否 | 是 |
-| 最后一份 `Block` 释放 | 0 | 是 | 是 |
-| 用 K 命中空闲的 7 | 1 | 否 | 是 |
-| 另一个请求也命中 K | 2 | 否 | 是 |
-| 两个请求都释放块 | 0 | 是 | 是 |
-| 为新内容分配块 7 | 1 | 否 | 否 |
+### 绑定与释放
 
-命中空闲块时，池必须重新占用该键指向的物理块，保留主键和别名。
-命中活跃块时，池共享已有占用。两种情况下都不能用无关的空闲块替代。
+`bind` 从 `start` 开始，依次写入命中的块和 `fresh` 个新块。允许覆盖旧位置，
+向表尾以外写入时中间留空。一次调用只更新一张表。
 
-## 待评审的取舍
+- 先验证全部命中。所需空闲块数等于命中列表中不同的空闲物理块数加上
+  `fresh`。容量不足返回 `NoCapacity`。计算时不提前回收即将被替换的旧块。
+- 先保留命中块，再从空闲队列为新内容分配不同的块。命中保留缓存键，
+  新分配清除该块的主键和所有别名。
+- 按位置更新绑定并释放被替换的旧引用。同一位置重新绑定同一块时计数不变。
+  命中列表为空且 `fresh == 0` 时，表保持原状。
 
-1. 块表是否需要单独记录逻辑长度？目前空洞和越界的查询结果相同。
-2. 是否有调用方需要只探测副本编号？如果所有调用方都会立即取得 `Block`，
-   可以只保留 `acquire_cached`，省掉 `lookup`。
+`share` 将来源表指定范围内的块追加到目标表末尾，每个位置增加一份引用。
+它适用于请求分叉或异步拷贝。来源范围必须连续有效且无空洞。
 
-本稿只约定单线程下的所有权与缓存接口。设备完成通知、跨线程传递、批量回滚和
-淘汰顺序另行讨论。
+位置或引用计数溢出返回 `Overflow`。来源范围无效或区间起点大于终点时返回
+`InvalidRange`。所有表操作失败时，表、计数、空闲队列和缓存索引全部保持原状。
+
+`release` 清空指定半开区间，保留逻辑长度。`truncate` 释放尾部并缩短表，
+可用于回退未接受的推测块。两者跳过空洞及越界位置，重复释放不会重复减计数。
+调用方必须使用来源池，跨池调用返回 `ForeignTable`。
+
+### 引用计数与空闲队列
+
+每次操作结束时，对每个物理块都应满足以下条件。
+
+- `ref_cnt` 等于所有请求表和任务表中该编号出现的次数。
+- 计数为零的块在空闲队列中恰好出现一次。计数大于零的块不在队列中。
+- 首次绑定时出队，最后一次解绑时入队。归零保留缓存键，`num_free()` 包含这些块。
+
+这些条件用于检查正确性。运行时按变动的位置增减计数，空闲队列支持按编号直接
+摘除命中的块。Decode 追加一个块时无需扫描已有前缀、其他请求或整个空闲队列。
+
+例如池里只剩一个空闲块 7，它恰好命中前缀 K。请求还需要一个新块时，
+`bind` 返回 `NoCapacity`，K 仍可命中。若 7 已被另一请求持有，则共享 7
+不消耗空闲容量，另有一个空闲块就能完成这次绑定。
+
+## 推理示例
+
+### Prefill 命中前缀，decode 扩展尾部
+
+假设池中有一个命中的完整前缀块和足够的空闲块。示例用断言标明成功路径。
+
+```rust
+fn infer(pool: &mut BlockPool, key: &CacheKey) {
+    let mut request = pool.new_table();
+    let hit = pool.lookup(key).next().unwrap();
+    pool.bind(&mut request, 0, &[(key, hit)], 2).unwrap();
+    assert_eq!(request.get(0), Some(hit));
+
+    // Decode 跨过块边界时，只分配新增的块。
+    let tail = request.len();
+    pool.bind(&mut request, tail, &[], 1).unwrap();
+    assert_eq!(request.len(), 4);
+
+    // 滑动窗口移除旧块，后续逻辑块号不变。
+    pool.release(&mut request, 0..1).unwrap();
+    assert_eq!(request.get(0), None);
+    assert_eq!(request.len(), 4);
+    pool.truncate(&mut request, 0).unwrap();
+}
+```
+
+### 拷贝尚未完成时请求结束
+
+```rust
+fn copy(pool: &mut BlockPool, key: CacheKey) {
+    let mut request = pool.new_table();
+    let mut pending = pool.new_table();
+    pool.bind(&mut request, 0, &[], 1).unwrap();
+    let id = request.get(0).unwrap();
+
+    // KV 写入完成后发布。提交拷贝前保留源块。
+    assert!(pool.publish(&request, 0, key));
+    pool.share(&request, 0..1, &mut pending).unwrap();
+    assert_eq!(pool.block(id).unwrap().ref_cnt(), 2);
+
+    pool.truncate(&mut request, 0).unwrap();
+    assert_eq!(pool.block(id).unwrap().ref_cnt(), 1);
+
+    // 收到拷贝完成通知后释放。
+    pool.truncate(&mut pending, 0).unwrap();
+    let block = pool.block(id).unwrap();
+    assert_eq!(block.ref_cnt(), 0);
+    assert!(pool.is_free(id));
+    assert!(block.hash().is_some());
+}
+```
+
+共享块只能读。需要改写共享尾块时，上层先保留源块，再绑定新块并复制有效 KV。
+确认设备完成后才释放拷贝所需的绑定。独占块若要覆盖已发布的内容，先调用 `evict`。
+
+本稿只约定块级操作。调度器负责将 token 范围转换为各组的块范围、协调多组容量、
+确定可发布的前缀和处理设备完成通知。跨组原子提交及淘汰顺序留待单独评审。
