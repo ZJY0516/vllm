@@ -14,24 +14,12 @@ pub struct BlockId(pub u32);
 
 } // verus!
 
+mod manager;
 mod pool;
 mod prefix;
 mod table;
 
+pub use manager::KVCacheManager;
 pub use pool::{Block, BlockPool};
 pub use prefix::{CacheKey, PrefixCache};
 pub use table::BlockTable;
-
-/// Allocate writable blocks, invalidating all old prefixes before exposing their IDs.
-/// The pool and index must belong to the same physical cache.
-pub fn allocate_fresh(
-    pool: &mut BlockPool,
-    cache: &mut PrefixCache,
-    n: usize,
-) -> Option<Vec<BlockId>> {
-    let ids = pool.allocate(n)?;
-    for &id in &ids {
-        cache.evict(id);
-    }
-    Some(ids)
-}

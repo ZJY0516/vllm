@@ -3,6 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use hashlink::LinkedHashSet;
+
 use crate::BlockId;
 
 /// An opaque prefix digest scoped to a KV cache group.
@@ -17,6 +19,8 @@ pub struct CacheKey {
 pub struct PrefixCache {
     by_key: HashMap<CacheKey, HashSet<BlockId>>,
     by_block: HashMap<BlockId, HashSet<CacheKey>>,
+    // One entry per idle block, ordered by last release.
+    evictable: LinkedHashSet<BlockId>,
 }
 
 impl PrefixCache {
@@ -36,10 +40,37 @@ impl PrefixCache {
         }
     }
 
+    pub(crate) fn num_evictable(&self) -> usize {
+        self.evictable.len()
+    }
+
+    pub(crate) fn mark_evictable(&mut self, id: BlockId) -> bool {
+        if !self.by_block.contains_key(&id) {
+            return false;
+        }
+        self.evictable.insert(id);
+        true
+    }
+
+    pub(crate) fn pin(&mut self, id: BlockId) -> bool {
+        self.evictable.remove(&id)
+    }
+
+    pub(crate) fn evict_oldest(&mut self) -> BlockId {
+        let id = *self.evictable.front().expect("no evictable block");
+        self.evict(id);
+        id
+    }
+
     /// Remove every key for this ID without disturbing replicas on other blocks.
     pub fn evict(&mut self, id: BlockId) {
+        self.invalidate(id);
+    }
+
+    /// Return whether the manager must put this ID back on the free stack.
+    pub(crate) fn invalidate(&mut self, id: BlockId) -> bool {
         let Some(keys) = self.by_block.remove(&id) else {
-            return;
+            return false;
         };
         for key in keys {
             let replicas = self.by_key.get_mut(&key).expect("missing prefix");
@@ -48,5 +79,6 @@ impl PrefixCache {
                 self.by_key.remove(&key);
             }
         }
+        self.evictable.remove(&id)
     }
 }

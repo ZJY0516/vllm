@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use vllm_kv_cache::{BlockId, BlockPool, BlockTable, CacheKey, PrefixCache, allocate_fresh};
+use vllm_kv_cache::{BlockId, BlockPool, BlockTable, CacheKey, KVCacheManager, PrefixCache};
 
 fn assert_allocates_only(pool: &mut BlockPool, expected: &[BlockId]) {
     let ids = pool.allocate(expected.len()).unwrap();
@@ -67,57 +67,26 @@ fn a_second_release_cannot_wrap_the_counter() {
 }
 
 #[test]
-fn touch_removes_arbitrary_free_blocks_and_counts_repeats() {
-    let mut pool = BlockPool::new(5);
-    let ids = pool.allocate(5).unwrap();
-    let [a, b, c, d, e] = ids[..] else {
-        unreachable!()
-    };
+fn uncached_pool_only_shares_live_blocks() {
+    let mut pool = BlockPool::new(3);
+    let ids = pool.allocate(3).unwrap();
+    let a = ids[0];
+    pool.touch(&[a, a]);
     pool.free(&ids);
-    pool.touch(&[c, a, e, c]);
-    assert_eq!(pool.num_free(), 2);
+    assert_eq!(pool.block(a).unwrap().ref_cnt(), 2);
     assert!(pool.allocate(3).is_none());
-    assert_allocates_only(&mut pool, &[b, d]);
-    pool.free(&[c]);
-    assert_eq!(pool.block(c).unwrap().ref_cnt(), 1);
-    assert_eq!(pool.allocate(1), None);
-    pool.free(&[d, a, e, b, c]);
-    assert_allocates_only(&mut pool, &ids);
+    assert_allocates_only(&mut pool, &ids[1..]);
+    pool.free(&[a, a]);
+    assert_allocates_only(&mut pool, &[a]);
 }
 
-// Compare the free set to independent reference counts for every sequence of four touches.
 #[test]
-fn free_set_matches_reference_counts() {
-    for mut pattern in 0..4usize.pow(4) {
-        let mut pool = BlockPool::new(4);
-        let ids = pool.allocate(4).unwrap();
-        pool.free(&ids);
-        let mut counts = [0; 4];
-        let mut released = Vec::new();
-        for _ in 0..4 {
-            let i = pattern % 4;
-            pattern /= 4;
-            pool.touch(&[ids[i]]);
-            counts[i] += 1;
-            released.push(ids[i]);
-            assert_eq!(pool.num_free(), counts.iter().filter(|&&c| c == 0).count());
-            for (&id, count) in ids.iter().zip(counts) {
-                let block = pool.block(id).unwrap();
-                assert_eq!(block.id(), id);
-                assert_eq!(block.ref_cnt(), count);
-                assert_eq!(pool.is_free(id), count == 0);
-            }
-        }
-        let untouched: Vec<_> = ids
-            .iter()
-            .zip(counts)
-            .filter_map(|(&id, count)| (count == 0).then_some(id))
-            .collect();
-        assert_allocates_only(&mut pool, &untouched);
-        pool.free(&released);
-        pool.free(&untouched);
-        assert_allocates_only(&mut pool, &ids);
-    }
+#[should_panic(expected = "cannot touch an unallocated block")]
+fn uncached_pool_rejects_free_ids() {
+    let mut pool = BlockPool::new(1);
+    let ids = pool.allocate(1).unwrap();
+    pool.free(&ids);
+    pool.touch(&ids);
 }
 
 #[test]
@@ -143,32 +112,106 @@ fn prefix_index_keeps_groups_replicas_and_aliases_distinct() {
 }
 
 #[test]
-fn cached_prefix_survives_release_until_overwritten() {
-    let mut pool = BlockPool::new(2);
-    let mut cache = PrefixCache::new();
-    let k = key(0, 1);
-    let first = allocate_fresh(&mut pool, &mut cache, 2).unwrap();
-    cache.publish(k.clone(), first[0]);
-    pool.free(&first);
+fn allocate_uses_free_blocks_before_evicting_exactly_the_shortfall() {
+    let mut manager = KVCacheManager::new(4);
+    let ids = manager.allocate(4).unwrap();
+    let [a, b, c, d] = ids[..] else {
+        unreachable!()
+    };
+    manager.publish(key(0, 1), a);
+    manager.publish(key(0, 2), b);
+    manager.publish(key(0, 3), c);
+    manager.free(&[d, a, b, c]);
+    assert_eq!((manager.num_free(), manager.num_evictable()), (1, 3));
 
-    let hit = cache.lookup(&k).next().unwrap();
-    assert_eq!(pool.num_free(), 2);
-    pool.touch(&[hit]);
-    assert!(allocate_fresh(&mut pool, &mut cache, 2).is_none());
-    assert_eq!(cache.lookup(&k).next(), Some(hit));
+    assert_eq!(manager.allocate(1).unwrap(), [d]);
+    assert_eq!(manager.lookup(&key(0, 1)).next(), Some(a));
+    manager.free(&[d]);
+    let allocated = manager.allocate(3).unwrap();
+    assert_eq!(
+        allocated.into_iter().collect::<HashSet<_>>(),
+        HashSet::from([a, b, d])
+    );
+    assert!(manager.lookup(&key(0, 1)).next().is_none());
+    assert!(manager.lookup(&key(0, 2)).next().is_none());
+    assert_eq!(manager.lookup(&key(0, 3)).next(), Some(c));
+    assert_eq!((manager.num_free(), manager.num_evictable()), (0, 1));
+}
 
-    let fresh = allocate_fresh(&mut pool, &mut cache, 1).unwrap();
+#[test]
+fn lookup_is_a_probe_but_a_new_last_release_refreshes_eviction_order() {
+    let mut manager = KVCacheManager::new(2);
+    let ids = manager.allocate(2).unwrap();
+    let (a, b) = (ids[0], ids[1]);
+    manager.publish(key(0, 1), a);
+    manager.publish(key(0, 2), b);
+    manager.free(&ids);
+    manager.touch(&[a, a]);
+    assert_eq!(manager.num_evictable(), 1);
+    manager.free(&[a]);
+    assert_eq!(manager.num_evictable(), 1);
+    manager.free(&[a]);
+    assert_eq!(manager.lookup(&key(0, 2)).next(), Some(b));
+    assert_eq!(manager.allocate(1).unwrap(), [b]);
+    assert_eq!(manager.lookup(&key(0, 1)).next(), Some(a));
+}
+
+#[test]
+fn failed_allocation_keeps_cached_replicas_and_their_order() {
+    let mut manager = KVCacheManager::new(3);
+    let ids = manager.allocate(3).unwrap();
+    let (a, b) = (ids[0], ids[1]);
+    manager.publish(key(0, 1), a);
+    manager.publish(key(0, 1), b);
+    manager.publish(key(0, 2), a);
+    manager.free(&[a, b]);
+    assert_eq!(manager.allocate(0), Some(vec![]));
+    assert_eq!(manager.allocate(3), None);
+    assert_eq!(manager.num_available(), 2);
+    assert_eq!(manager.lookup(&key(0, 1)).count(), 2);
+    assert_eq!(manager.lookup(&key(0, 2)).next(), Some(a));
+    assert_eq!(manager.allocate(1).unwrap(), [a]);
+    assert!(manager.lookup(&key(0, 2)).next().is_none());
+    assert_eq!(manager.lookup(&key(0, 1)).next(), Some(b));
+}
+
+#[test]
+fn explicit_eviction_recycles_only_idle_blocks_once() {
+    let mut manager = KVCacheManager::new(2);
+    let ids = manager.allocate(2).unwrap();
+    let (a, b) = (ids[0], ids[1]);
+    manager.publish(key(0, 1), a);
+    manager.publish(key(1, 1), b);
+    manager.free(&[a]);
+    manager.evict(a);
+    manager.evict(a);
+    manager.evict(b);
+    assert_eq!((manager.num_free(), manager.num_evictable()), (1, 0));
+    assert_eq!(manager.allocate(1).unwrap(), [a]);
+    assert!(manager.allocate(1).is_none());
+    manager.free(&[b]);
+    assert_eq!(manager.allocate(1).unwrap(), [b]);
+}
+
+#[test]
+fn in_flight_offload_protects_a_prefix_after_window_removal() {
+    let mut manager = KVCacheManager::new(1);
+    let ids = manager.allocate(1).unwrap();
+    let id = ids[0];
+    manager.publish(key(0, 1), id);
+    manager.free(&ids);
+    assert_eq!(manager.num_free(), 0);
+    assert_eq!(manager.num_available(), 1);
+
+    let hit = manager.lookup(&key(0, 1)).next().unwrap();
+    manager.touch(&[hit]);
     let mut request = BlockTable::new();
     request.append(0, &[hit]);
-    request.append(1, &fresh);
-    assert_ne!(request.get(0), request.get(1));
-
-    // The offload keeps the source alive after the sliding window advances.
-    pool.touch(&[hit]);
-    pool.free(&[request.remove(0).unwrap()]);
-    assert!(pool.allocate(1).is_none());
-    pool.free(&[hit]);
-    assert_eq!(cache.lookup(&k).next(), Some(hit));
-    assert_eq!(allocate_fresh(&mut pool, &mut cache, 1).unwrap(), [hit]);
-    assert!(cache.lookup(&k).next().is_none());
+    manager.touch(&[hit]);
+    manager.free(&[request.remove(0).unwrap()]);
+    assert_eq!(manager.block(id).unwrap().ref_cnt(), 1);
+    assert_eq!(manager.allocate(1), None);
+    manager.free(&[id]);
+    assert_eq!(manager.allocate(1).unwrap(), [id]);
+    assert!(manager.lookup(&key(0, 1)).next().is_none());
 }

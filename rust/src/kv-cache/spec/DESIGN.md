@@ -1,7 +1,7 @@
 # Rust KV Cache 设计与接口
 
 `vllm-kv-cache` 管理单线程调度下的完整块元数据。三个模块只共用池内物理编号 `BlockId`。
-上层 KV Cache Manager 负责组合操作，并为每个物理池配一个独立的前缀索引。
+`KVCacheManager` 负责组合操作，并为每个物理池配一个独立的前缀索引。
 
 | 模块 | 管理的关系 |
 | --- | --- |
@@ -12,10 +12,10 @@
 ## 设计边界
 
 物理块是否可分配、一个请求在什么位置使用它、它的内容能否命中前缀，是三个
-独立的问题。例如请求结束后，物理块可以同时处于空闲集合和前缀索引中。
+独立的问题。例如请求结束后，已缓存的块仍可命中。只有完全空闲的块不足时才回收它。
 此时 Offload 可以临时持有该块，整个过程都无需请求表。
 
-本 crate 提供三个模块和组合分配函数。上层负责计算前缀哈希、选择缓存组、
+本 crate 提供三个模块和单池 Manager。上层负责计算前缀哈希、选择缓存组、
 把 token 范围转换成逻辑块号，以及确认设备工作已完成。下文以省略方法体的
 Rust 签名描述接口，组合示例说明调度器如何使用它们。当前范围不含部分块命中、
 跨线程调度、GPU 存储分配或 Python 绑定。
@@ -85,63 +85,35 @@ impl BlockPool {
 }
 ```
 
-`new(num_blocks)` 只接收物理块数量。池为每个块分配池内唯一的 `BlockId`，
-编号可以不连续。所有块初始空闲，`num_free() == num_blocks`。
-`new(0)` 创建空池。对未知编号，`block` 返回 `None`，`is_free` 返回 `false`。
+单独使用 [BlockPool](../src/pool.rs) 时，池管理未启用前缀缓存的物理块。
+`new(num_blocks)` 只接收块数，每个块有池内唯一的 `BlockId`。实现用向量下标
+作为编号，容量上限为 `u32::MAX`。调用方无需假设编号连续或按特定顺序分配。
 
-| 操作 | 每个物理块的计数变化 | 空闲集合 |
-| --- | --- | --- |
-| `allocate(n)` | 选取 n 个不同的空闲块，各从 0 到 1 | 移出 |
-| `touch(ids)` | 每出现一次加 1 | 从 0 变为正数时移出 |
-| `free(ids)` | 每出现一次减 1 | 降到 0 时加入 |
+- 初始所有块空闲，`num_free() == num_blocks`。`new(0)` 创建空池。未知编号的
+  `block` 和 `is_free` 分别返回 `None` 和 `false`。
+- `allocate(n)` 从 `Vec<BlockId>` 空闲栈末尾批量取出 n 个块，各持有一份引用。
+  容量不足时返回 `None`，栈保持原状。`allocate(0)` 返回空向量。
+- `touch(ids)` 为已经持有的块增加引用。完全空闲的块只能通过分配取得。
+- `free(ids)` 为每个编号减少一份引用。未启用缓存时，最后一次释放直接入栈。
 
-`allocate` 返回的每个编号已对应一份引用。容量不足返回 `None`，池保持原状。
-`allocate(0)` 返回 `Some(Vec::new())`。空批次的 `touch` 和 `free` 无效果。
+批次内每次出现都计数。例如对已有一份引用的块调用 `touch(&[id, id])` 后，
+计数为 3。空批次无效果。调用方须保证编号属于本池、计数不溢出、每次释放
+都交还自己持有的引用。违反前置条件可能触发 panic，无效批次不保证回滚。
 
-`touch` 和 `free` 按出现次数处理重复编号。例如对空闲块调用
-`touch(&[id, id])` 后计数为 2，只移出一次。`free(&[id])` 后计数为 1，仍不可分配。
-
-调用方须使用本池的有效编号，保证计数不溢出，且每次 `free` 都交还自己持有的
-一份引用。池只能看到总数，无法仅凭编号区分持有者。对池内编号，`is_free(id)` 等价于
-`ref_cnt == 0`。空闲编号在 `free` 中恰好出现一次，其他编号不在其中。
-
-[当前实现](../src/pool.rs) 使用向量下标作为编号，容量上限为 `u32::MAX`。
-调用方不能依赖编号连续或分配顺序。
-
-`append` 的位置非法、`touch` 或 `free` 使用未知编号、计数溢出或下溢均违反
-接口前置条件，会触发 panic。上层不能依赖无效批次回滚。正常的容量不足返回
-`None`，适合调度器重新选择请求。
-
-### 为什么用稀疏集合
-
-普通空闲栈可以批量取块和归还块。这里还需要按编号重新占用任意空闲块。
-例如空闲集合的内部顺序为 `[a, b, c, d]`，前缀命中 `b` 时，只能取出 `b`。
-设计不要求保留其他空闲块的相对顺序。
-
-- `free: Vec<BlockId>` 紧密存储所有空闲编号。`allocate(n)` 从末尾用
-  `split_off` 一次取出 n 个编号。剩余编号的位置不变。
-- `position: Vec<u32>` 记录空闲编号对应的下标。对每个有效下标 j，
-  `position[free[j]] == j`。占用期间不读取该块的反向下标。
-- `touch(&[b])` 首次占用时用 `swap_remove` 得到 `[a, d, c]`，只更新
-  `position[d]`。最后一次 `free(&[b])` 把 b 追加到末尾并记录新下标。
-
-两张数组合计每块占用 8 字节的元素空间。批处理成本与输入长度成正比。
-刚释放的缓存块可能马上被分配给新内容，即使还有其他空闲块。当前设计保证
-前缀命中的内容有效，不保证缓存保留时间或淘汰顺序。
+启用缓存时，通过第 5 节的 Manager 操作。它私有地持有池和索引，决定计数
+降到零的块进入空闲栈还是驱逐候选集合。
 
 ### 相关 Rust 实现
 
 - [TGI RadixAllocator](https://github.com/huggingface/text-generation-inference/blob/main/backends/v3/src/radix.rs)
-  从空闲向量末尾批量分配，不足时从前缀树驱逐。这里允许已缓存的块直接进入
-  空闲集合，因此命中时还需要按编号删除。
+  从空闲向量末尾批量分配，不足时从前缀树回收。这里也先用空闲栈，驱逐策略由
+  前缀索引单独维护。
 - [Wasmtime 的索引分配器](https://github.com/bytecodealliance/wasmtime/blob/main/crates/wasmtime/src/runtime/vm/instance/allocator/pooling/index_allocator.rs#L114-L150)
-  用槽位编号链接可复用的实例槽，支持按模块亲和性选择。需要维护复用顺序时
-  可以采用这种结构，Rust 节点之间无需互相借用。
+  用槽位编号链接可复用的实例槽，适合按模块亲和性选择槽位。
 - [DenseSlotMap](https://github.com/orlp/slotmap/blob/master/src/dense.rs#L373-L386)
-  删除紧密数组中的元素后修复被移动项的下标。这里沿用这个操作，物理编号保持不变。
+  用反向下标支持从紧密数组中移除任意项。这里的空闲栈无需按编号移除。
 - [rCore bitmap-allocator](https://github.com/rcore-os/bitmap-allocator/blob/master/src/lib.rs#L106-L161)
-  通过分层位图定位空闲位置，也能按范围移除。若空闲集合的内存开销成为瓶颈，
-  可评估这种表示。
+  通过分层位图定位空闲位置。若栈的内存开销成为瓶颈，可评估这种表示。
 
 ## 4. PrefixCache
 
@@ -169,56 +141,82 @@ impl PrefixCache {
 的映射。按编号驱逐时只访问关联键，最后一个副本被驱逐时删除空集合。正反两个方向
 必须一致，即按键能查到某个编号，当且仅当按该编号能查到这个键。
 
+### 缓存块的驱逐顺序
+
+索引为每个可驱逐的物理编号保留一个候选位置，多个别名不重复计数。
+候选使用 `hashlink::LinkedHashSet`，按最后一次释放的先后顺序排列。
+`lookup` 只探测。真正命中时，Manager 通过 `touch` 移除候选。再次归零时
+加入末尾。仅在需要新块且空闲栈容量不足时，从最早归还的候选开始回收。
+
 ## 5. 上层如何组合接口
 
-Manager 负责把表、任务和索引关联到正确的物理池。每次调度操作结束时，
-每个块的引用计数都应满足以下关系。
-
-```text
-ref_cnt = 请求表中该编号出现的次数 + 在途任务独立持有的引用数
-```
-
-索引命中的物理块必须包含对应前缀在该位置的完整 KV。上层持有有效引用并确认
-整个块的 KV 已就绪后才可发布。共享块只读，独占块若要覆盖已发布的内容，须先
-调用 `evict`。最后一次 `free` 保留索引，后续请求仍可命中。
-
-### 为新内容分配时清除旧索引
-
-[`allocate_fresh`](../src/lib.rs) 将分配和驱逐放在同一个操作中。取得编号后，先清除它们关联的旧键，
-再返回给调用方。期间不能插入查询、让出调度权或写入新内容。
+[KVCacheManager](../src/manager.rs) 管理一个物理池及其前缀索引。请求表由
+调度器持有。启用缓存时，所有引用和索引变更都由 Manager 协调。
 
 ```rust
-pub fn allocate_fresh(
-    pool: &mut BlockPool, cache: &mut PrefixCache, n: usize,
-) -> Option<Vec<BlockId>> {
-    let ids = pool.allocate(n)?;
-    for &id in &ids {
-        cache.evict(id);
-    }
-    Some(ids)
+impl KVCacheManager {
+    pub fn new(num_blocks: usize) -> Self;
+    pub fn block(&self, id: BlockId) -> Option<&Block>;
+    pub fn num_free(&self) -> usize;
+    pub fn num_evictable(&self) -> usize;
+    pub fn num_available(&self) -> usize;
+
+    pub fn allocate(&mut self, n: usize) -> Option<Vec<BlockId>>;
+    pub fn touch(&mut self, ids: &[BlockId]);
+    pub fn free(&mut self, ids: &[BlockId]);
+    pub fn lookup(&self, key: &CacheKey) -> impl Iterator<Item = BlockId> + '_;
+    pub fn publish(&mut self, key: CacheKey, id: BlockId);
+    pub fn evict(&mut self, id: BlockId);
 }
 ```
 
-分配失败时池和索引都保持原状。关闭前缀缓存时，上层可以直接调用 `pool.allocate`。
+每次调度操作结束时，每个块恰好处于一种状态。
+
+| 状态 | 引用计数 | 前缀索引 | 可分配容量 |
+| --- | --- | --- | --- |
+| 使用中 | 大于零 | 可有可无 | 不计入 |
+| 可驱逐 | 零 | 有 | 计入 `num_evictable()` |
+| 完全空闲 | 零 | 无 | 计入 `num_free()` |
+
+```text
+ref_cnt = 请求表中该编号出现的次数 + 在途任务独立持有的引用数
+num_available = num_free + num_evictable
+```
+
+- 持有引用且整个块已写完时才能 `publish`。共享块只读，独占块若要覆盖
+  已发布的内容，须先调用 `evict`。
+- 最后一次 `free` 时，有缓存键的块进入驱逐候选集合。其他块直接回到空闲栈。
+- `touch` 可以增加已有引用，也可以重新占用命中的可驱逐块。完全空闲的块
+  没有可复用的内容，对它调用 `touch` 会触发 panic。
+- 显式 `evict(id)` 清除该块的所有键。可驱逐块立即回到空闲栈。使用中的块
+  保留原引用，待最后一次释放后才能入栈。
+
+### 只回收缺少的块
+
+`allocate(n)` 先检查总容量。若 `n > num_available()`，返回 `None`，
+保留所有引用、缓存键及驱逐顺序。否则只回收 `max(0, n - num_free())` 个候选。
+每个候选先清除所有键，再进入空闲栈。最后由池一次取出 n 个块。
+
+例如有 2 个完全空闲块、3 个可驱逐块。申请 2 个块保留全部前缀，申请 4 个块
+仅驱逐两个最早归还的缓存块，申请 6 个块直接失败。这三个例子分别从同一状态出发。
 
 ### Prefill 命中前缀，decode 扩展尾部
 
-调度时先确认命中和容量，再 `touch` 命中块，最后为新内容分配块。所需空闲块数
-等于命中列表中不同的空闲物理块数加上新增块数。顺序颠倒可能覆盖本轮要读的前缀。
-下面以一个前缀块和两个新块为例。多个副本可选时，优先复用已被持有的块。
+调度时先确认命中和容量，再 `touch` 所有命中块，最后分配新块。所需容量等于
+命中列表中不同的可驱逐物理块数加上新增块数。多个副本可选时，优先复用使用中的块。
+下面以一个前缀块和两个新块为例。
 
 ```rust
-fn prefill(
-    pool: &mut BlockPool, cache: &mut PrefixCache, key: &CacheKey,
-) -> Option<BlockTable> {
-    let hit = cache.lookup(key).min_by_key(|&id| pool.is_free(id))?;
-    let needed = 2 + usize::from(pool.is_free(hit));
-    if pool.num_free() < needed {
+fn prefill(manager: &mut KVCacheManager, key: &CacheKey) -> Option<BlockTable> {
+    let hit = manager.lookup(key)
+        .min_by_key(|&id| manager.block(id).unwrap().ref_cnt() == 0)?;
+    let needed = 2 + usize::from(manager.block(hit)?.ref_cnt() == 0);
+    if manager.num_available() < needed {
         return None;
     }
 
-    pool.touch(&[hit]);
-    let fresh = allocate_fresh(pool, cache, 2).expect("capacity checked");
+    manager.touch(&[hit]);
+    let fresh = manager.allocate(2).expect("capacity checked");
     let mut table = BlockTable::new();
     table.append(0, &[hit]);
     table.append(1, &fresh);
@@ -226,9 +224,9 @@ fn prefill(
 }
 
 // 调用方已确认设备不再访问该请求的块。
-fn finish(pool: &mut BlockPool, table: BlockTable) {
+fn finish(manager: &mut KVCacheManager, table: BlockTable) {
     let ids: Vec<_> = table.slots().iter().flatten().copied().collect();
-    pool.free(&ids);
+    manager.free(&ids);
 }
 ```
 
@@ -238,39 +236,37 @@ fn finish(pool: &mut BlockPool, table: BlockTable) {
 
 | 推理场景 | 上层操作 |
 | --- | --- |
-| Decode 跨过块边界 | `allocate_fresh` 后从表尾 `append`，已有块无需再次 `touch` |
+| Decode 跨过块边界 | `allocate` 后从表尾 `append`，已有块无需再次 `touch` |
 | 请求分叉 | 对共享的完整只读块调用 `touch`，再将编号追加到子请求的表 |
 | 滑动窗口前移 | `remove` 移出旧编号，确认设备不再访问后 `free` |
 | 请求完成、抢占或取消 | 消费整张表，将每个非空位置的引用释放或转交给在途任务 |
 
-### Offload 独立持有空闲缓存块
+### Offload 独立持有可驱逐的缓存块
 
-即使所有请求都已结束，Offload 仍可选中一个空闲缓存块。传输期间需保护该块，
+即使所有请求都已结束，Offload 仍可选中一个缓存块。传输期间需保护该块，
 整个过程无需创建请求表。
 
 ```rust
 fn offload(key: CacheKey) {
-    let mut pool = BlockPool::new(1);
-    let mut cache = PrefixCache::new();
-    let ids = allocate_fresh(&mut pool, &mut cache, 1).unwrap();
-    let id = ids[0];
-    // 完整块写入完成后发布，随后请求结束。
-    cache.publish(key.clone(), id);
-    pool.free(&ids);
-    assert!(pool.is_free(id));
+    let mut manager = KVCacheManager::new(1);
+    let ids = manager.allocate(1).unwrap();
+    manager.publish(key.clone(), ids[0]);
+    manager.free(&ids);
+    assert_eq!(manager.num_free(), 0);
+    assert_eq!(manager.num_evictable(), 1);
 
-    let src = cache.lookup(&key).next().unwrap();
-    pool.touch(&[src]);
-    assert_eq!(pool.block(src).unwrap().ref_cnt(), 1);
+    let src = manager.lookup(&key).next().unwrap();
+    manager.touch(&[src]);
+    assert!(manager.allocate(1).is_none());
 
     // 收到传输完成通知后归还。旧前缀仍可命中。
-    pool.free(&[src]);
-    assert_eq!(cache.lookup(&key).next(), Some(src));
+    manager.free(&[src]);
+    assert_eq!(manager.lookup(&key).next(), Some(src));
 
-    // 池只有一个块，分配给新内容时旧前缀失效。
-    let next = allocate_fresh(&mut pool, &mut cache, 1).unwrap();
-    assert!(cache.lookup(&key).next().is_none());
-    pool.free(&next);
+    // 没有完全空闲的块，分配给新内容时才驱逐旧前缀。
+    let next = manager.allocate(1).unwrap();
+    assert!(manager.lookup(&key).next().is_none());
+    manager.free(&next);
 }
 ```
 
@@ -283,19 +279,20 @@ fn offload(key: CacheKey) {
 `append` 的后置条件分别约束原有位置、补齐的空洞和追加的编号。`remove` 的
 后置条件只允许目标位置变为空洞。两者共同保证已有逻辑位置不会被重新绑定。
 
-[块记录](../src/pool.rs) 的 Verus 规格约束单块计数变化。增减操作保留编号，
-且返回值准确标识从零开始占用或最后一次归还。`remove_free` 的证明假定反向
-下标正确且目标块空闲，证明执行后反向下标仍然正确，恰好移除目标块，其他块
-的集合成员关系保持不变。
+[物理池](../src/pool.rs) 验证了单块计数增减、最后一次释放的判断，以及
+`take_free` 从栈尾恰好取出指定数量的编号，容量不足时栈保持不变。
+[Manager](../src/manager.rs) 的 `eviction_count` 证明了失败当且仅当容量不足，
+成功时所需的驱逐数量恰好等于缺口，且不超过候选数。
 
-[集成测试](../tests/lifecycle.rs) 覆盖批量引用计数、空闲集合、前缀副本与别名、
-滑动窗口、传输期间保留引用和物理块复用。整个池的批量操作、前缀双向索引和上层组合契约
-尚未经过 Verus 证明。
+[集成测试](../tests/lifecycle.rs) 覆盖空闲优先、驱逐顺序、命中后重新占用、
+容量不足、多个副本及别名、滑动窗口和传输期间的引用。整个池的批量操作、
+前缀双向索引、候选集合及跨模块状态一致性尚未经过 Verus 证明。
 
-从 `rust/src/kv-cache` 目录运行以下命令。Verus 版本为 `0.2026.12.20.7c69201`。
+从 `rust/src/kv-cache` 运行以下命令。验证使用 Verus `0.2026.12.20.7c69201`
+自带的 `cargo-verus` 和 Rust `1.100.1`，通过 Cargo 解析依赖。
 
 ```sh
 cargo test --locked -p vllm-kv-cache
 cargo clippy --locked -p vllm-kv-cache --all-targets -- -D warnings
-verus --crate-type lib src/lib.rs
+cargo +1.100.1 verus verify --locked -p vllm-kv-cache
 ```

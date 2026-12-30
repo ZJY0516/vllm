@@ -35,24 +35,22 @@ impl Block {
         self.ref_cnt
     }
 
-    fn acquire(&mut self) -> (was_free: bool)
+    fn acquire(&mut self)
         requires old(self).ref_cnt < usize::MAX,
         ensures
             final(self).id == old(self).id,
             final(self).ref_cnt == old(self).ref_cnt + 1,
-            was_free == (old(self).ref_cnt == 0),
     {
         assert!(self.ref_cnt < usize::MAX);
         self.ref_cnt += 1;
-        self.ref_cnt == 1
     }
 
-    fn release(&mut self) -> (is_free: bool)
+    fn release(&mut self) -> (last: bool)
         requires old(self).ref_cnt > 0,
         ensures
             final(self).id == old(self).id,
             final(self).ref_cnt + 1 == old(self).ref_cnt,
-            is_free == (final(self).ref_cnt == 0),
+            last == (final(self).ref_cnt == 0),
     {
         assert!(self.ref_cnt > 0);
         self.ref_cnt -= 1;
@@ -60,49 +58,20 @@ impl Block {
     }
 }
 
-spec fn indexed(free: Seq<BlockId>, position: Seq<u32>) -> bool {
-    forall|j: int| 0 <= j < free.len() ==> {
-        let i = #[trigger] free[j].0 as int;
-        &&& i < position.len()
-        &&& position[i] == j
-    }
-}
-
-fn remove_free(free: &mut Vec<BlockId>, position: &mut Vec<u32>, id: BlockId)
-    requires
-        indexed(old(free)@, old(position)@),
-        old(free)@.contains(id),
+fn take_free(free: &mut Vec<BlockId>, n: usize) -> (result: Option<Vec<BlockId>>)
     ensures
-        indexed(final(free)@, final(position)@),
-        final(position).len() == old(position).len(),
-        final(free).len() + 1 == old(free).len(),
-        forall|b: BlockId| final(free)@.contains(b) == (old(free)@.contains(b) && b != id),
+        result.is_none() == (n > old(free).len()),
+        result.is_none() ==> final(free)@ == old(free)@,
+        result.is_some() ==> result.unwrap().len() == n,
+        result.is_some() ==> final(free)@ + result.unwrap()@ == old(free)@,
 {
-    proof { old(free)@.lemma_contains_to_index(id); }
-    let pos = position[id.0 as usize];
-    free.swap_remove(pos as usize);
-    if (pos as usize) < free.len() {
-        let moved = free[pos as usize];
-        position.set(moved.0 as usize, pos);
+    if n > free.len() {
+        return None;
     }
-    assert forall|b: BlockId| free@.contains(b) == (old(free)@.contains(b) && b != id) by {
-        if free@.contains(b) {
-            let j = free@.lemma_contains_to_index(b);
-            if j == pos {
-                assert(old(free)@[free.len() as int] == b);
-            } else {
-                assert(old(free)@[j] == b);
-            }
-        }
-        if old(free)@.contains(b) && b != id {
-            let j = old(free)@.lemma_contains_to_index(b);
-            if j == free.len() {
-                assert(free@[pos as int] == b);
-            } else {
-                assert(free@[j] == b);
-            }
-        }
-    }
+    let start = free.len() - n;
+    let ids = free.split_off(start);
+    assert(free@ + ids@ =~= old(free)@);
+    Some(ids)
 }
 
 } // verus!
@@ -111,8 +80,6 @@ fn remove_free(free: &mut Vec<BlockId>, position: &mut Vec<u32>, id: BlockId)
 pub struct BlockPool {
     blocks: Vec<Block>,
     free: Vec<BlockId>,
-    // Only valid for idle blocks: free[position[id]] == id.
-    position: Vec<u32>,
 }
 
 impl BlockPool {
@@ -128,7 +95,6 @@ impl BlockPool {
         Self {
             blocks,
             free: (0..count).map(BlockId).collect(),
-            position: (0..count).collect(),
         }
     }
 
@@ -145,34 +111,43 @@ impl BlockPool {
     }
 
     /// Acquire one reference per new block, or leave the pool unchanged on exhaustion.
-    /// Use [`crate::allocate_fresh`] when a prefix index is enabled.
+    /// Use [`crate::KVCacheManager`] when a prefix index is enabled.
     pub fn allocate(&mut self, n: usize) -> Option<Vec<BlockId>> {
-        let start = self.free.len().checked_sub(n)?;
-        let ids = self.free.split_off(start);
+        let ids = take_free(&mut self.free, n)?;
         for &id in &ids {
-            self.blocks[id.0 as usize].acquire();
+            self.acquire(id);
         }
         Some(ids)
     }
 
-    /// Acquire existing contents. Callers must hold a reference or validate a current hit.
+    /// Add references to live blocks. A standalone pool cannot revive a free ID.
     pub fn touch(&mut self, ids: &[BlockId]) {
         for &id in ids {
-            let i = id.0 as usize;
-            if self.blocks[i].acquire() {
-                remove_free(&mut self.free, &mut self.position, id);
+            assert!(!self.is_free(id), "cannot touch an unallocated block");
+            self.acquire(id);
+        }
+    }
+
+    /// Return one owned reference per ID to an uncached pool.
+    pub fn free(&mut self, ids: &[BlockId]) {
+        for &id in ids {
+            if self.release(id) {
+                self.recycle(id);
             }
         }
     }
 
-    /// Return one owned reference per ID. The last release makes a block reusable.
-    pub fn free(&mut self, ids: &[BlockId]) {
-        for &id in ids {
-            let i = id.0 as usize;
-            if self.blocks[i].release() {
-                self.position[i] = self.free.len() as u32;
-                self.free.push(id);
-            }
-        }
+    // The manager decides where the last reference goes.
+    pub(crate) fn release(&mut self, id: BlockId) -> bool {
+        self.blocks[id.0 as usize].release()
+    }
+
+    pub(crate) fn acquire(&mut self, id: BlockId) {
+        self.blocks[id.0 as usize].acquire();
+    }
+
+    pub(crate) fn recycle(&mut self, id: BlockId) {
+        debug_assert!(self.is_free(id));
+        self.free.push(id);
     }
 }
