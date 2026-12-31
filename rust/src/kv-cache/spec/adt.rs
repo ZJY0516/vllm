@@ -8,7 +8,10 @@ use vstd::prelude::*;
 
 pub mod axioms;
 pub mod composition;
+pub mod planning;
+pub mod policy;
 pub mod properties;
+pub mod provision;
 pub mod reachability;
 pub mod request;
 pub mod sharing;
