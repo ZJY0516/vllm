@@ -1,11 +1,11 @@
 # Rust KV Cache 设计与接口
 
 `vllm-kv-cache` 管理单线程调度下的完整块元数据。每个 `KVCacheManager`
-管理一个物理池、一份前缀索引和一张持有者到物理块的映射。
+管理一个物理池和一份前缀索引。逻辑位置和异步任务的生命周期由上层管理。
 
 | 模块 | 管理的关系 |
 | --- | --- |
-| `KVCacheManager` | 持有者和逻辑位置 → 物理编号，协调引用变化 |
+| `KVCacheManager` | 协调引用计数、缓存命中和驱逐 |
 | `BlockPool` | 物理编号 → `Block` 及其引用计数 |
 | `PrefixCache` | 前缀缓存键 → 持有该内容的物理编号集合 |
 
@@ -15,7 +15,7 @@
 独立的问题。例如请求结束后，已缓存的块仍可命中。只有完全空闲的块不足时才回收它。
 此时 Offload 可以临时持有该块，无需创建请求。
 
-当前每个请求只有一条逻辑序列，`group_id` 只区分前缀键。上层负责计算前缀哈希、
+调度器负责保存每个请求各缓存组的物理编号，计算前缀哈希、
 把 token 范围转换成逻辑块号，以及确认设备工作已完成。下文以省略方法体的
 Rust 签名描述接口，组合示例说明调度器如何使用它们。当前范围不含部分块命中、
 跨线程调度、GPU 存储分配或 Python 绑定。
@@ -42,30 +42,37 @@ impl Block {
 持有引用。复制编号、读取 `&Block` 和查询前缀索引都不改变计数。
 物理块空闲时记录依然存在，计数为零。
 
-## 2. 引用持有者
+## 2. 引用凭证
 
-[KVCacheManager](../src/manager.rs) 为每个独立释放引用的持有者保存一条逻辑块序列。
-调度器和 Connector 决定持有者的生命周期，Manager 只根据完整的 `OwnerId` 操作。
+普通 Rust 构建中，[KVCacheManager](../src/manager.rs) 只保存两个字段。
 
 ```rust
-/// (namespace, local ID)
-pub type OwnerId = (usize, usize);
-
 pub struct KVCacheManager {
     pool: BlockPool,
     cache: PrefixCache,
-    owner_to_blocks: HashMap<OwnerId, Vec<Option<BlockId>>>,
 }
 ```
 
-- 上层分配命名空间和本地编号。例如请求 7 用 `(0, 7)`，传输 7 用 `(1, 7)`。
-  两者可以单独释放。Manager 不解释命名空间的含义。
-- `owner_to_blocks[owner][i]` 为 `Some(id)` 时持有一份引用，为 `None` 时表示空洞。
-  同一块在多个位置出现时逐次计数。例如请求持有 `[Some(b), None]`，传输持有
-  `[Some(b), Some(b)]`，则 b 的引用计数为 3。释放请求后还剩 2，传输完成后归零。
-- 上层通过 `blocks(owner)` 借用只读切片。复制编号、返回分配结果、向 GPU 传递
-  映射都不增加引用。如果可以延迟释放整个请求，等设备完成再调用 `free` 即可。
-  如果只需保护部分块，先用独立的持有者调用 `touch`，再释放请求。
+上层保存实际用到的 `BlockId`。调度器可以把请求的引用直接转交给 Connector，
+等传输完成再释放。若两者需要独立释放，Connector 在请求结束前调用一次
+`touch` 取得自己的引用。两种方式都无需向 Manager 登记请求或任务编号。
+
+Verus 通过 `#[verus_spec(with ...)]` 为调用增加只在验证时存在的
+`Tracked<Permits>`。一个批次按块号的**出现次数**持有凭证。例如 `[a, b, a]`
+携带两份 a 和一份 b。凭证绑定到签发它的 Manager 实例，不能复制或跨池使用。
+复制块号不会复制凭证。
+
+| 操作 | 凭证变化 |
+| --- | --- |
+| `allocate(n)` | 成功时为每个新块签发一份。失败时返回空凭证批次 |
+| `touch(ids)` | 每次出现都签发一份，允许同一编号重复出现 |
+| `publish(key, id)` | 借用包含该块的凭证，发布后仍由调用方持有 |
+| `free(ids)` | 消耗同一池中与 ids 多重集合完全相等的一批凭证 |
+| 查询和驱逐 | 不签发也不消耗凭证 |
+
+调用方可以移动整批凭证，也可以用 `MultisetToken::remove` 取出一份，再用
+`insert` 放进同一池的另一批凭证。拆分和合并只改变凭证归属，不改变引用计数。
+因此滑动窗口可以仅归还过期部分，同一批块也可以按不同于分配时的顺序归还。
 
 ## 3. BlockPool
 
@@ -152,17 +159,13 @@ impl PrefixCache {
 impl KVCacheManager {
     pub fn new(num_blocks: usize) -> Self;
     pub fn block(&self, id: BlockId) -> Option<&Block>;
-    pub fn blocks(&self, owner: OwnerId) -> &[Option<BlockId>];
     pub fn num_free(&self) -> usize;
     pub fn num_evictable(&self) -> usize;
     pub fn num_available(&self) -> usize;
 
-    pub fn allocate(
-        &mut self, owner: OwnerId, index: usize, n: usize,
-    ) -> Option<Vec<BlockId>>;
-    pub fn touch(&mut self, owner: OwnerId, index: usize, ids: &[BlockId]);
-    pub fn remove(&mut self, owner: OwnerId, index: usize) -> Option<BlockId>;
-    pub fn free(&mut self, owner: OwnerId);
+    pub fn allocate(&mut self, n: usize) -> Option<Vec<BlockId>>;
+    pub fn touch(&mut self, ids: &[BlockId]);
+    pub fn free(&mut self, ids: &[BlockId]);
 
     pub fn lookup(&self, key: &CacheKey) -> impl Iterator<Item = BlockId> + '_;
     pub fn publish(&mut self, key: CacheKey, id: BlockId);
@@ -172,14 +175,10 @@ impl KVCacheManager {
 
 ### 引用的生命周期
 
-- `allocate(owner, index, n)` 分配新块并绑定到持有者。`touch(owner, index, ids)`
-  按给定顺序绑定已有引用的块或当前前缀命中块。两个方法都要求 `index` 不小于
-  当前逻辑长度，且追加后的长度能用 `usize` 表示。跳过的位置补 `None`。
-- `blocks(owner)` 对未知持有者返回空切片。`remove(owner, index)` 释放指定位置，
-  留下不可重新绑定的空洞。返回的编号不携带引用。空洞或越界返回 `None`。
-- `free(owner)` 删除整条记录，按逻辑位置顺序释放非空引用。未知持有者无效果。
-  ID 在活跃期间必须唯一。上层须避免重复提交同一任务，确认旧完成通知不会再到达后
-  才能复用 ID。
+- `allocate(n)` 返回 n 个可写块。上层把编号写入相应的逻辑位置。
+- `touch(ids)` 为使用中的块或仍然命中的缓存块增加引用。调用方须保证计数不溢出。
+- `free(ids)` 按给定顺序逐份释放。调用方只能释放自己持有的引用。
+  重复释放同一份引用违反契约。空批次无效果。
 
 每次调度操作结束时，每个块恰好处于一种状态。
 
@@ -190,7 +189,7 @@ impl KVCacheManager {
 | 完全空闲 | 零 | 无 | 计入 `num_free()` |
 
 ```text
-ref_cnt = 所有持有者的非空槽位中该编号出现的总次数
+ref_cnt = 已签发且尚未归还的该块凭证数
 num_available = num_free + num_evictable
 ```
 
@@ -204,7 +203,7 @@ num_available = num_free + num_evictable
 
 ### 只回收缺少的块
 
-`allocate(owner, index, n)` 先检查总容量。若 `n > num_available()`，返回 `None`，
+`allocate(n)` 先检查总容量。若 `n > num_available()`，返回 `None`，
 保留所有引用、缓存键及驱逐顺序。否则只回收 `max(0, n - num_free())` 个候选。
 每个候选先清除所有键，再进入空闲栈。最后由池一次取出 n 个块。
 
@@ -218,9 +217,7 @@ num_available = num_free + num_evictable
 下例为新请求绑定一个前缀块，再分配两个新块。
 
 ```rust
-fn prefill(
-    manager: &mut KVCacheManager, req: OwnerId, key: &CacheKey,
-) -> Option<Vec<BlockId>> {
+fn prefill(manager: &mut KVCacheManager, key: &CacheKey) -> Option<Vec<BlockId>> {
     let hit = manager.lookup(key)
         .min_by_key(|&id| manager.block(id).unwrap().ref_cnt() == 0)?;
     let needed = 2 + usize::from(manager.block(hit)?.ref_cnt() == 0);
@@ -228,8 +225,10 @@ fn prefill(
         return None;
     }
 
-    manager.touch(req, 0, &[hit]);
-    manager.allocate(req, 1, 2)
+    manager.touch(&[hit]);
+    let mut blocks = vec![hit];
+    blocks.extend(manager.allocate(2).expect("capacity checked"));
+    Some(blocks)
 }
 ```
 
@@ -239,62 +238,64 @@ Manager 调用分别生效，后续分配失败不会撤销先前成功的 `touc
 
 | 推理场景 | 上层操作 |
 | --- | --- |
-| Decode 跨过块边界 | 在 `blocks(req).len()` 处调用 `allocate` |
-| 请求分叉 | 用子请求编号调用 `touch` 绑定共享的完整只读块 |
-| 滑动窗口前移 | 确认设备不再依赖该位置的请求引用后调用 `remove` |
-| 请求完成、抢占或取消 | 确认独立任务已登记且请求不再使用这些块后调用 `free(req)` |
+| Decode 跨过块边界 | 将 `allocate` 返回的编号追加到请求 |
+| 请求分叉 | 对共享的完整只读块调用 `touch`，把新引用交给子请求 |
+| 滑动窗口前移 | 请求移出旧编号，设备不再使用后调用 `free` |
+| 请求完成、抢占或取消 | 释放请求仍持有的引用，保留已转交给传输任务的引用 |
 
 ### Offload 跨越请求结束
 
 ```rust
 fn offload(key: CacheKey) {
     let mut manager = KVCacheManager::new(1);
-    let req = (0, 7);
-    let transfer = (1, 7);
-    let next = (0, 8);
-    let id = manager.allocate(req, 0, 1).unwrap()[0];
+    let request = manager.allocate(1).unwrap();
+    let id = request[0];
     manager.publish(key.clone(), id);
-    manager.touch(transfer, 0, &[id]);
+    let transfer = [id];
+    manager.touch(&transfer);
     assert_eq!(manager.block(id).unwrap().ref_cnt(), 2);
 
-    manager.free(req);
+    manager.free(&request);
     assert_eq!(manager.block(id).unwrap().ref_cnt(), 1);
-    assert!(manager.allocate(next, 0, 1).is_none());
+    assert!(manager.allocate(1).is_none());
 
-    // 设备确认任务 7 已完成。
-    manager.free(transfer);
+    // 设备确认传输已完成。
+    manager.free(&transfer);
     assert_eq!(manager.block(id).unwrap().ref_cnt(), 0);
     assert_eq!(manager.num_evictable(), 1);
     assert_eq!(manager.lookup(&key).next(), Some(id));
-    assert_eq!(manager.allocate(next, 0, 1).unwrap(), [id]);
+    let next = manager.allocate(1).unwrap();
+    assert_eq!(next, [id]);
     assert!(manager.lookup(&key).next().is_none());
-    manager.free(next);
+    manager.free(&next);
 }
 ```
 
 ## 验证范围
 
-### 引用计数等于实际持有次数
+### 引用计数等于未归还的凭证数
 
-[所有权证明](../src/ownership.rs) 将 `owner_to_blocks` 中每一行的元素按出现次数
-相加，得到多重集合 `occurrences`。这些计数直接来自 Rust 映射的数学视图，
-与物理池里存储的计数相互独立。
+[凭证状态机](../src/permits.rs) 用 Verus 的 `tokenized_state_machine!` 为每个
+Manager 建立一个独立实例。证明分两步进行。
+
+1. 状态机的 `outstanding` 由 Manager 独占，`permits` 以多重集合形式分给调用方。
+   不变量 `exact` 要求两者相等。初始时两者为空。`issue` 同时增加相同的多重集合。
+   `redeem` 消耗调用方交回的凭证，证明其数量不超过未归还量，再从两边扣除。
+   `covers` 用借用的凭证证明该块仍有引用。
+2. [Manager](../src/manager.rs) 的 `consistent()` 将状态机和 Rust 物理池关联。
+   对任意块 b，每次公开操作正常返回时均有以下等式。
 
 ```text
-actual_refs(b) = occurrences(owner_to_blocks).count(Some(b))
-∀ b. pool.refs(b) = actual_refs(b)
+pool.refs(b) = outstanding.count(b) = permits.count(b)
 ```
 
-`split_row` 对有限映射的大小归纳，证明任意一行的贡献都能从总数中单独分离。
-修改一个持有者的记录只需证明这一行改变了多少次引用，并保证其他行不变。
-`None` 不会匹配 `Some(b)`，所以补空洞、重复移除空洞都不影响计数。
-这些计算只在验证时使用。
+`free` 的公开契约只要求 Manager 一致、凭证来自本池且与传入编号逐项计数相等。
+由凭证推出编号有效且释放量不会超过物理计数，再调用内部释放循环。
+`block(id)` 的后置条件也把返回的实际计数直接关联到 `outstanding`。
 
-[Manager](../src/manager.rs) 的 `consistent()` 在存储不变量上增加上述等式。
-`block(id)` 的后置条件将实际返回的块计数与 `actual_refs(id)` 直接关联。
-`live_iff_owned` 进一步证明，计数大于零当且仅当至少一个持有者的槽位
-包含该块，且所有这样的编号都有效。因此所有持有者记录清空后，即使前缀
-索引保留缓存，池中也不再有正引用计数。
+[已验证的调用示例](../src/permits.rs) 中，`offload_round_trip` 用
+`proof_with!` 接收分配和共享产生的两批凭证，发布时借用请求凭证，再分别归还。
+Verus 检查计数依次为 1、2、1、0。普通 Rust 构建擦除这部分证明和状态机字段。
 
 ### 三个模块共享的状态不变量
 
@@ -323,12 +324,11 @@ b ∈ Q  ⇔  refs(b) = 0 ∧ b ∈ dom(links)
 
 | 操作 | Verus 检查的关键性质 |
 | --- | --- |
-| `publish` | 只发布持有引用的块。正向表插入新配对时才更新反向表，引用数和队列不变 |
-| `touch` | 追加到指定持有者，每次出现加一。零引用的命中块退出 Q，所有前缀关联保留 |
-| `remove` | 只清除目标位置，原来有块时才减一 |
-| `free` | 删除指定持有者的记录，每个非空位置减一，其他持有者保持不变 |
+| `publish` | 借用凭证发布持有引用的块。正向表插入新配对时才更新反向表，引用数和队列不变 |
+| `touch` | 每次出现加一并签发凭证。零引用的命中块退出 Q，所有前缀关联保留 |
+| `free` | 每份凭证减一，批次中的重复编号按出现次数释放 |
 | `evict` | 删除目标块的全部别名，保留其他副本。只有原来在 Q 中的块回到 F |
-| `allocate` | 成功时移除 Q 的前缀，长度恰好等于缺口。向持有者追加并返回 n 个不同的原零引用块，各有一份引用且没有旧键。其余块的引用和键不变 |
+| `allocate` | 成功时移除 Q 的前缀，长度恰好等于缺口。返回 n 个不同的原零引用块，各有一份引用且没有旧键。其余块的引用和键不变 |
 | 分配失败 | 当且仅当 n 大于可用容量时返回 `None`，整个 Manager 状态不变 |
 
 批量增加和释放引用的循环不变量用已处理编号的多重集合描述计数差。
@@ -345,11 +345,15 @@ b ∈ Q  ⇔  refs(b) = 0 ∧ b ∈ dom(links)
   这些库操作的内部实现没有经过本项目证明。
 - `lookup_set` 验证查询得到的副本集合。公开 `lookup` 的迭代器适配和
   `Default` 到 `new` 的转发在验证范围之外。
-- 调用方须遵守追加位置、编号有效性及计数不溢出等前置条件。无效输入可能触发
-  panic，证明不覆盖 panic 后的状态。前缀命中结果须仍有效。
-- 等式覆盖 Manager 中登记的所有引用。调度器负责在设备使用期间保留请求引用或
-  用独立 ID 绑定任务用到的块，并在完成后释放。证明不覆盖 ID 分配、漏登记、
-  GPU 执行时序或哈希和实际 KV 内容的对应关系。
+- 凭证证明依赖 Verus 状态机宏生成的令牌接口和 vstd 的 `MultisetToken` 规格。
+  独立使用的 `BlockPool` 只验证数值契约。Manager 的池为私有字段。
+- `Tracked` 禁止重复使用已移动的凭证，但允许丢弃凭证。丢弃不会执行 `free`，
+  该引用仍计入未归还量，可能导致容量泄漏。证明不保证引用最终都会归还。
+- 普通 Rust 调用方只传块号。它必须遵守相同的所有权契约。若两方共享一个块，
+  其中一方错误地释放两次，单靠运行时计数无法识别第二次释放属于另一方。
+  上层如何保存凭证、设备是否已完成访问以及哈希是否匹配实际内容都需另行验证。
+- 调用方须保证编号和命中结果仍有效，计数不溢出。无效输入可能触发 panic，
+  证明不覆盖 panic 后的状态。
 
 [集成测试](../tests/lifecycle.rs) 用真实容器覆盖命中后重新占用、移除队列中间的块、
 多个副本及别名、容量不足、滑动窗口和传输期间的引用。

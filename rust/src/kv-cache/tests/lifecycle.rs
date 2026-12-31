@@ -3,15 +3,7 @@
 
 use std::collections::HashSet;
 
-use vllm_kv_cache::{BlockId, BlockPool, CacheKey, KVCacheManager, OwnerId, PrefixCache};
-
-fn request(id: usize) -> OwnerId {
-    (0, id)
-}
-
-fn offload(id: usize) -> OwnerId {
-    (1, id)
-}
+use vllm_kv_cache::{BlockId, BlockPool, CacheKey, KVCacheManager, PrefixCache};
 
 fn assert_allocates_only(pool: &mut BlockPool, expected: &[BlockId]) {
     let ids = pool.allocate(expected.len()).unwrap();
@@ -28,34 +20,6 @@ fn key(group_id: usize, digest: u8) -> CacheKey {
         group_id,
         hash: vec![digest; 32],
     }
-}
-
-#[test]
-fn sliding_window_preserves_logical_positions() {
-    let mut manager = KVCacheManager::new(3);
-    let ids = manager.allocate(request(1), 2, 2).unwrap();
-    let (a, b) = (ids[0], ids[1]);
-    assert_eq!(manager.remove(request(1), 2), Some(a));
-    assert_eq!(manager.remove(request(1), 2), None);
-    assert_eq!(manager.remove(request(1), 6), None);
-    let c = manager.allocate(request(1), 4, 1).unwrap()[0];
-    assert_eq!(
-        manager.blocks(request(1)),
-        [None, None, None, Some(b), Some(c)]
-    );
-    manager.free(request(1));
-    manager.free(request(1));
-    assert!(manager.blocks(request(1)).is_empty());
-    assert_eq!(manager.num_free(), 3);
-}
-
-#[test]
-#[should_panic]
-fn removed_positions_cannot_be_rebound() {
-    let mut manager = KVCacheManager::new(1);
-    manager.allocate(request(1), 0, 1).unwrap();
-    manager.remove(request(1), 0);
-    manager.allocate(request(1), 0, 1).unwrap();
 }
 
 #[test]
@@ -127,20 +91,20 @@ fn prefix_index_keeps_groups_replicas_and_aliases_distinct() {
 #[test]
 fn allocate_uses_free_blocks_before_evicting_exactly_the_shortfall() {
     let mut manager = KVCacheManager::new(4);
-    let ids = manager.allocate(request(0), 0, 4).unwrap();
+    let ids = manager.allocate(4).unwrap();
     let [a, b, c, d] = ids[..] else {
         unreachable!()
     };
     manager.publish(key(0, 1), a);
     manager.publish(key(0, 2), b);
     manager.publish(key(0, 3), c);
-    manager.free(request(0));
+    manager.free(&[d, a, b, c]);
     assert_eq!((manager.num_free(), manager.num_evictable()), (1, 3));
 
-    assert_eq!(manager.allocate(request(1), 0, 1).unwrap(), [d]);
+    assert_eq!(manager.allocate(1).unwrap(), [d]);
     assert_eq!(manager.lookup(&key(0, 1)).next(), Some(a));
-    manager.free(request(1));
-    let allocated = manager.allocate(request(1), 0, 3).unwrap();
+    manager.free(&[d]);
+    let allocated = manager.allocate(3).unwrap();
     assert_eq!(
         allocated.into_iter().collect::<HashSet<_>>(),
         HashSet::from([a, b, d])
@@ -154,37 +118,36 @@ fn allocate_uses_free_blocks_before_evicting_exactly_the_shortfall() {
 #[test]
 fn lookup_is_a_probe_but_a_new_last_release_refreshes_eviction_order() {
     let mut manager = KVCacheManager::new(2);
-    let ids = manager.allocate(request(0), 0, 2).unwrap();
+    let ids = manager.allocate(2).unwrap();
     let (a, b) = (ids[0], ids[1]);
     manager.publish(key(0, 1), a);
     manager.publish(key(0, 2), b);
-    manager.free(request(0));
-    manager.touch(request(2), 0, &[a, a]);
+    manager.free(&ids);
+    manager.touch(&[a, a]);
     assert_eq!(manager.num_evictable(), 1);
-    manager.remove(request(2), 0);
+    manager.free(&[a]);
     assert_eq!(manager.num_evictable(), 1);
-    manager.free(request(2));
+    manager.free(&[a]);
     assert_eq!(manager.lookup(&key(0, 2)).next(), Some(b));
-    assert_eq!(manager.allocate(request(1), 0, 1).unwrap(), [b]);
+    assert_eq!(manager.allocate(1).unwrap(), [b]);
     assert_eq!(manager.lookup(&key(0, 1)).next(), Some(a));
 }
 
 #[test]
 fn failed_allocation_keeps_cached_replicas_and_their_order() {
     let mut manager = KVCacheManager::new(3);
-    let ids = manager.allocate(request(0), 0, 3).unwrap();
+    let ids = manager.allocate(3).unwrap();
     let (a, b) = (ids[0], ids[1]);
     manager.publish(key(0, 1), a);
     manager.publish(key(0, 1), b);
     manager.publish(key(0, 2), a);
-    manager.remove(request(0), 0);
-    manager.remove(request(0), 1);
-    assert_eq!(manager.allocate(request(1), 0, 0), Some(vec![]));
-    assert_eq!(manager.allocate(request(1), 0, 3), None);
+    manager.free(&[a, b]);
+    assert_eq!(manager.allocate(0), Some(vec![]));
+    assert_eq!(manager.allocate(3), None);
     assert_eq!(manager.num_available(), 2);
     assert_eq!(manager.lookup(&key(0, 1)).count(), 2);
     assert_eq!(manager.lookup(&key(0, 2)).next(), Some(a));
-    assert_eq!(manager.allocate(request(1), 0, 1).unwrap(), [a]);
+    assert_eq!(manager.allocate(1).unwrap(), [a]);
     assert!(manager.lookup(&key(0, 2)).next().is_none());
     assert_eq!(manager.lookup(&key(0, 1)).next(), Some(b));
 }
@@ -192,45 +155,48 @@ fn failed_allocation_keeps_cached_replicas_and_their_order() {
 #[test]
 fn explicit_eviction_recycles_only_idle_blocks_once() {
     let mut manager = KVCacheManager::new(2);
-    let ids = manager.allocate(request(0), 0, 2).unwrap();
+    let ids = manager.allocate(2).unwrap();
     let (a, b) = (ids[0], ids[1]);
     manager.publish(key(0, 1), a);
     manager.publish(key(1, 1), b);
-    manager.remove(request(0), 0);
+    manager.free(&[a]);
     manager.evict(a);
     manager.evict(a);
     manager.evict(b);
     assert_eq!((manager.num_free(), manager.num_evictable()), (1, 0));
-    assert_eq!(manager.allocate(request(1), 0, 1).unwrap(), [a]);
-    assert!(manager.allocate(request(1), 1, 1).is_none());
-    manager.free(request(0));
-    assert_eq!(manager.allocate(request(1), 1, 1).unwrap(), [b]);
+    assert_eq!(manager.allocate(1).unwrap(), [a]);
+    assert!(manager.allocate(1).is_none());
+    manager.free(&[b]);
+    assert_eq!(manager.allocate(1).unwrap(), [b]);
 }
 
 #[test]
-fn offload_protects_a_prefix_after_window_removal() {
+fn in_flight_offload_protects_a_prefix_after_window_removal() {
     let mut manager = KVCacheManager::new(1);
-    let id = manager.allocate(request(0), 0, 1).unwrap()[0];
+    let ids = manager.allocate(1).unwrap();
+    let id = ids[0];
     manager.publish(key(0, 1), id);
-    manager.free(request(0));
+    manager.free(&ids);
     assert_eq!(manager.num_free(), 0);
     assert_eq!(manager.num_available(), 1);
 
     let hit = manager.lookup(&key(0, 1)).next().unwrap();
-    manager.touch(request(2), 0, &[hit]);
-    manager.touch(offload(7), 0, &[hit]);
-    assert_eq!(manager.remove(request(2), 0), Some(hit));
+    let request = [hit];
+    let transfer = [hit];
+    manager.touch(&request);
+    manager.touch(&transfer);
+    manager.free(&request);
     assert_eq!(manager.block(id).unwrap().ref_cnt(), 1);
-    assert_eq!(manager.allocate(request(1), 0, 1), None);
-    manager.free(offload(7));
-    assert_eq!(manager.allocate(request(1), 0, 1).unwrap(), [id]);
+    assert_eq!(manager.allocate(1), None);
+    manager.free(&transfer);
+    assert_eq!(manager.allocate(1).unwrap(), [id]);
     assert!(manager.lookup(&key(0, 1)).next().is_none());
 }
 
 #[test]
 fn removing_and_releasing_middle_candidates_preserves_other_replicas() {
     let mut manager = KVCacheManager::new(4);
-    let ids = manager.allocate(request(0), 0, 4).unwrap();
+    let ids = manager.allocate(4).unwrap();
     let [a, b, c, d] = ids[..] else {
         unreachable!()
     };
@@ -238,66 +204,77 @@ fn removing_and_releasing_middle_candidates_preserves_other_replicas() {
     for &id in &ids {
         manager.publish(k.clone(), id);
     }
-    manager.free(request(0));
-    manager.touch(request(2), 0, &[b, b]);
+    manager.free(&ids);
+    manager.touch(&[b, b]);
     manager.evict(c);
-    manager.free(request(2));
+    manager.free(&[b, b]);
     assert_eq!((manager.num_free(), manager.num_evictable()), (1, 3));
-    assert_eq!(manager.allocate(request(1), 0, 1).unwrap(), [c]);
-    for (index, id) in [a, d, b].into_iter().enumerate() {
-        assert_eq!(manager.allocate(request(1), index + 1, 1).unwrap(), [id]);
+    assert_eq!(manager.allocate(1).unwrap(), [c]);
+    for id in [a, d, b] {
+        assert_eq!(manager.allocate(1).unwrap(), [id]);
         assert!(!manager.lookup(&k).any(|hit| hit == id));
         assert_eq!(manager.lookup(&k).count(), manager.num_available());
     }
-    assert!(manager.allocate(request(3), 0, 1).is_none());
+    assert!(manager.allocate(1).is_none());
 }
 
 #[test]
-fn counts_request_slots_and_task_occurrences_independently() {
+fn empty_batches_leave_the_manager_unchanged() {
+    let mut manager = KVCacheManager::new(0);
+    assert_eq!(manager.allocate(0), Some(vec![]));
+    manager.touch(&[]);
+    manager.free(&[]);
+    assert_eq!(manager.num_available(), 0);
+    assert!(manager.allocate(1).is_none());
+}
+
+#[test]
+fn shared_batches_can_be_split_and_returned_in_any_order() {
     let mut manager = KVCacheManager::new(2);
-    let ids = manager.allocate(request(1), 0, 2).unwrap();
+    let ids = manager.allocate(2).unwrap();
     let (a, b) = (ids[0], ids[1]);
     manager.publish(key(0, 1), a);
-    manager.touch(request(2), 1, &[a, a]);
-    manager.touch(offload(1), 0, &[a, b, a]);
-    manager.touch(offload(2), 0, &[b]);
-    assert_eq!(manager.blocks(offload(1)), [Some(a), Some(b), Some(a)]);
+    manager.touch(&[a, a]);
+    manager.touch(&[a, b, a]);
+    manager.touch(&[b]);
     assert_eq!(manager.block(a).unwrap().ref_cnt(), 5);
     assert_eq!(manager.block(b).unwrap().ref_cnt(), 3);
-    assert_eq!(manager.blocks(request(2)), [None, Some(a), Some(a)]);
 
-    manager.free(request(1));
-    manager.remove(request(2), 1);
+    manager.free(&[b, a, a]);
     assert_eq!(manager.block(a).unwrap().ref_cnt(), 3);
     assert_eq!(manager.block(b).unwrap().ref_cnt(), 2);
-    assert_eq!(manager.allocate(request(2), 3, 1), None);
-    assert_eq!(manager.blocks(request(2)), [None, None, Some(a)]);
-    manager.free(request(2));
-    assert_eq!(manager.num_available(), 0);
-    manager.free(offload(1));
-    assert!(manager.blocks(offload(1)).is_empty());
-    manager.free(offload(1));
+    assert!(manager.allocate(1).is_none());
+    manager.free(&[a, a, a, b]);
     assert_eq!(manager.block(a).unwrap().ref_cnt(), 0);
     assert_eq!(manager.block(b).unwrap().ref_cnt(), 1);
     assert_eq!(manager.num_evictable(), 1);
-    manager.free(offload(2));
+    manager.free(&[b]);
     assert_eq!(manager.num_free(), 1);
     assert_eq!(manager.num_available(), 2);
 }
 
 #[test]
-fn task_can_revive_an_idle_prefix_without_a_request() {
+fn offload_can_pin_an_idle_prefix_without_a_request() {
     let mut manager = KVCacheManager::new(1);
-    let id = manager.allocate(request(1), 0, 1).unwrap()[0];
+    let ids = manager.allocate(1).unwrap();
+    let id = ids[0];
     manager.publish(key(0, 1), id);
-    manager.free(request(1));
-    manager.touch(offload(7), 0, &[id]);
+    manager.free(&ids);
+    manager.touch(&ids);
     assert_eq!(manager.num_evictable(), 0);
     manager.evict(id);
-    assert!(manager.allocate(request(1), 0, 1).is_none());
-    manager.free(offload(7));
-    assert_eq!(manager.allocate(request(1), 0, 1).unwrap(), [id]);
-    manager.touch(offload(7), 0, &[id]);
-    manager.free(offload(7));
-    assert_eq!(manager.block(id).unwrap().ref_cnt(), 1);
+    assert!(manager.allocate(1).is_none());
+    manager.free(&ids);
+    assert_eq!(manager.allocate(1).unwrap(), [id]);
+}
+
+#[test]
+fn sliding_window_releases_only_the_expired_prefix() {
+    let mut manager = KVCacheManager::new(3);
+    let ids = manager.allocate(3).unwrap();
+    manager.free(&ids[..1]);
+    assert_eq!(manager.allocate(1).unwrap(), ids[..1]);
+    assert!(manager.allocate(1).is_none());
+    manager.free(&ids[1..]);
+    assert_eq!(manager.num_available(), 2);
 }

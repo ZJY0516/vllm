@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::HashMap;
-
 use vstd::prelude::*;
 
-use crate::ownership::{append, take_slot};
-use crate::{Block, BlockId, BlockPool, CacheKey, OwnerId, PrefixCache};
+#[cfg(verus_keep_ghost)]
+use vstd::multiset::Multiset;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::{InstanceId, ValueToken};
+
+#[cfg(verus_keep_ghost)]
+use crate::permits::{Permits, references};
+use crate::{Block, BlockId, BlockPool, CacheKey, PrefixCache};
 
 verus! {
-
-#[cfg(verus_keep_ghost)]
-use crate::ownership::{appended, occurrences, removed, row, split_row};
-#[cfg(verus_keep_ghost)]
-use vstd::std_specs::hash::hash_map_inv;
 
 fn eviction_count(free: usize, evictable: usize, n: usize) -> (result: Option<usize>)
     ensures
@@ -29,7 +28,10 @@ fn eviction_count(free: usize, evictable: usize, n: usize) -> (result: Option<us
 pub struct KVCacheManager {
     pool: BlockPool,
     cache: PrefixCache,
-    owner_to_blocks: HashMap<OwnerId, Vec<Option<BlockId>>>,
+    #[cfg(verus_keep_ghost)]
+    instance: Tracked<references::Instance>,
+    #[cfg(verus_keep_ghost)]
+    outstanding: Tracked<references::outstanding>,
 }
 
 impl KVCacheManager {
@@ -41,31 +43,33 @@ impl KVCacheManager {
         self.pool().stack().len() + self.cache().queue().len()
     }
 
-    pub closed spec fn owners(&self) -> Map<OwnerId, Vec<Option<BlockId>>> {
-        self.owner_to_blocks@
+    pub closed spec fn instance_id(&self) -> InstanceId {
+        self.instance@.id()
     }
 
-    pub open spec fn slots(&self, owner: OwnerId) -> Seq<Option<BlockId>> {
-        row(self.owners(), owner)
+    pub closed spec fn outstanding(&self) -> Multiset<BlockId> {
+        self.outstanding@.value()
     }
 
-    pub open spec fn actual_refs(&self, id: BlockId) -> nat {
-        occurrences(self.owners()).count(Some(id))
+    pub open spec fn matches_batch(&self, permits: Permits, ids: Seq<BlockId>) -> bool {
+        &&& permits.instance_id() == self.instance_id()
+        &&& permits.multiset() == ids.to_multiset()
+    }
+
+    pub closed spec fn ledger_valid(&self) -> bool {
+        self.outstanding@.instance_id() == self.instance_id()
     }
 
     pub open spec fn consistent(&self) -> bool {
         &&& self.storage_consistent()
-        &&& forall|id: BlockId| #[trigger] self.pool().refs(id) == self.actual_refs(id)
-    }
-
-    pub closed spec fn owners_valid(&self) -> bool {
-        hash_map_inv(&self.owner_to_blocks)
+        &&& forall|id: BlockId| #[trigger] self.pool().refs(id)
+            == self.outstanding().count(id)
     }
 
     pub open spec fn storage_consistent(&self) -> bool {
         let pool = self.pool();
         let cache = self.cache();
-        &&& self.owners_valid()
+        &&& self.ledger_valid()
         &&& pool.well_formed()
         &&& cache.well_formed()
         &&& pool.size() <= usize::MAX
@@ -75,18 +79,6 @@ impl KVCacheManager {
             (pool.valid(id) && pool.refs(id) == 0 && !cache.cached(id))
         &&& forall|id: BlockId| #[trigger] cache.queue().contains(id) ==
             (pool.refs(id) == 0 && cache.cached(id))
-    }
-
-    pub proof fn live_iff_owned(&self, id: BlockId)
-        requires self.consistent(),
-        ensures
-            self.pool().refs(id) > 0 ==> self.pool().valid(id),
-            (self.pool().refs(id) > 0) == (exists|owner: OwnerId|
-                self.owners().contains_key(owner)
-                    && #[trigger] self.owners()[owner]@.contains(Some(id))),
-    {
-        crate::ownership::has_owner(self.owners(), Some(id));
-        if self.pool.refs(id) > 0 { self.pool.live_is_valid(id); }
     }
 
     pub proof fn hit_is_reusable(&self, key: (usize, Seq<u8>), id: BlockId)
@@ -102,13 +94,18 @@ impl KVCacheManager {
     pub fn new(num_blocks: usize) -> (m: Self)
         requires num_blocks <= u32::MAX, crate::key_model(),
         ensures
-            m.consistent(), m.owners() == Map::empty(),
+            m.consistent(), m.outstanding() == Multiset::empty(),
             m.pool().size() == num_blocks, m.available() == num_blocks,
     {
+        let tracked (Tracked(instance), Tracked(outstanding), _) =
+            references::Instance::new();
         Self {
+            #[cfg(verus_keep_ghost)]
+            instance: Tracked(instance),
+            #[cfg(verus_keep_ghost)]
+            outstanding: Tracked(outstanding),
             pool: BlockPool::new(num_blocks),
             cache: PrefixCache::new(),
-            owner_to_blocks: HashMap::new(),
         }
     }
 
@@ -116,22 +113,11 @@ impl KVCacheManager {
         requires self.consistent(),
         ensures
             b.is_some() == self.pool().valid(id),
-            b.is_some() ==> b.unwrap()@.1 == self.actual_refs(id),
+            b.is_some() ==> b.unwrap()@.1 == self.outstanding().count(id),
             b.is_some() ==> b.unwrap()@.0 == id
                 && b.unwrap()@.1 == self.pool().refs(id),
     {
         self.pool.block(id)
-    }
-
-    /// Read logical positions, including holes. An unknown owner has no slots.
-    pub fn blocks(&self, owner: OwnerId) -> (slots: &[Option<BlockId>])
-        requires self.consistent(),
-        ensures slots@ == self.slots(owner),
-    {
-        match self.owner_to_blocks.get(&owner) {
-            Some(slots) => slots.as_slice(),
-            None => &[],
-        }
     }
 
     /// Blocks immediately writable without eviction.
@@ -200,52 +186,55 @@ impl KVCacheManager {
         self.num_free() + self.num_evictable()
     }
 
-    /// Allocate and bind n new blocks. Insufficient capacity leaves all state intact.
-    pub fn allocate(
-        &mut self, owner: OwnerId, index: usize, n: usize,
-    ) -> (result: Option<Vec<BlockId>>)
-        requires
-            old(self).consistent(),
-            old(self).slots(owner).len() <= index, index + n <= usize::MAX,
+    pub open spec fn allocation(
+        &self, before: &Self, n: usize, result: Option<Vec<BlockId>>,
+    ) -> bool {
+        &&& result.is_none() == (n > before.available())
+        &&& result.is_none() ==> *self == *before
+        &&& result.is_some() ==> {
+            let ids = result.unwrap()@;
+            let deficit = if n > before.pool().stack().len() {
+                n - before.pool().stack().len()
+            } else { 0 };
+            &&& ids.len() == n
+            &&& ids.no_duplicates()
+            &&& self.available() + n == before.available()
+            &&& self.cache().queue()
+                == before.cache().queue().skip(deficit)
+            &&& forall|id: BlockId| #![auto] ids.contains(id) ==> {
+                &&& before.pool().valid(id)
+                &&& before.pool().refs(id) == 0
+                &&& self.pool().refs(id) == 1
+                &&& !self.cache().cached(id)
+            }
+            &&& forall|id: BlockId| #![auto] !ids.contains(id) ==> {
+                &&& self.pool().refs(id) == before.pool().refs(id)
+                &&& self.cache().cached(id) == before.cache().cached(id)
+                &&& before.cache().cached(id) ==>
+                    self.cache().links()[id] == before.cache().links()[id]
+            }
+        }
+    }
+
+    fn allocate_blocks(&mut self, n: usize) -> (result: Option<Vec<BlockId>>)
+        requires old(self).consistent(),
         ensures
-            final(self).consistent(),
-            final(self).owners().remove(owner) == old(self).owners().remove(owner),
+            final(self).storage_consistent(),
+            final(self).instance_id() == old(self).instance_id(),
+            final(self).outstanding() == old(self).outstanding(),
             final(self).pool().size() == old(self).pool().size(),
-            result.is_none() == (n > old(self).available()),
-            result.is_none() ==> *final(self) == *old(self),
-            result.is_some() ==> {
-                let ids = result.unwrap()@;
-                let deficit = if n > old(self).pool().stack().len() {
-                    n - old(self).pool().stack().len()
-                } else { 0 };
-                &&& appended(old(self).slots(owner), final(self).slots(owner), index, ids)
-                &&& ids.len() == n
-                &&& ids.no_duplicates()
-                &&& final(self).available() + n == old(self).available()
-                &&& final(self).cache().queue()
-                    == old(self).cache().queue().skip(deficit)
-                &&& forall|id: BlockId| #![auto] ids.contains(id) ==> {
-                    &&& old(self).pool().valid(id)
-                    &&& old(self).pool().refs(id) == 0
-                    &&& final(self).pool().refs(id) == 1
-                    &&& !final(self).cache().cached(id)
-                }
-                &&& forall|id: BlockId| #![auto] !ids.contains(id) ==> {
-                    &&& final(self).pool().refs(id) == old(self).pool().refs(id)
-                    &&& final(self).cache().cached(id) == old(self).cache().cached(id)
-                    &&& old(self).cache().cached(id) ==>
-                        final(self).cache().links()[id] == old(self).cache().links()[id]
-                }
-            },
+            final(self).allocation(old(self), n, result),
+            result.is_some() ==>
+                final(self).pool().gained(&old(self).pool(), result.unwrap()@),
     {
-        assert!(index >= self.blocks(owner).len() && n <= usize::MAX - index);
         let needed = eviction_count(self.num_free(), self.num_evictable(), n)?;
         let mut i = 0;
         while i < needed
             invariant
                 i <= needed <= old(self).cache.queue().len(),
                 self.consistent(),
-                self.owners() == old(self).owners(),
+                self.instance_id() == old(self).instance_id(),
+                self.outstanding() == old(self).outstanding(),
                 self.pool.size() == old(self).pool.size(),
                 forall|id: BlockId| self.pool.refs(id) == old(self).pool.refs(id),
                 self.pool.stack().len() == old(self).pool.stack().len() + i,
@@ -265,8 +254,9 @@ impl KVCacheManager {
         }
         let ghost stack = self.pool.stack();
         assert(stack.len() >= n);
-        let blocks = self.pool.allocate(n).expect("capacity checked");
-        let ghost ids = blocks@;
+        let result = self.pool.allocate(n);
+        assert(result.is_some());
+        let ghost ids = result.unwrap()@;
         assert forall|id: BlockId| #![auto] !ids.contains(id) implies
             self.cache.cached(id) == old(self).cache.cached(id) by {
             if stack.contains(id) {
@@ -279,15 +269,15 @@ impl KVCacheManager {
             broadcast use vstd::seq_lib::to_multiset_contains;
             assert(self.pool.gained(&old(self).pool, ids));
         }
-        append(&mut self.owner_to_blocks, owner, index, blocks.as_slice());
-        Some(blocks)
+        result
     }
 
     fn reclaim_one(&mut self)
         requires old(self).consistent(), old(self).cache.queue().len() > 0,
         ensures
             final(self).consistent(),
-            final(self).owners() == old(self).owners(),
+            final(self).instance_id() == old(self).instance_id(),
+            final(self).outstanding() == old(self).outstanding(),
             final(self).pool.size() == old(self).pool.size(),
             forall|b: BlockId| final(self).pool.refs(b) == old(self).pool.refs(b),
             final(self).pool.stack()
@@ -311,7 +301,8 @@ impl KVCacheManager {
             !old(self).pool.stack().contains(id), old(self).pool.refs(id) < usize::MAX,
         ensures
             final(self).storage_consistent(),
-            final(self).owners() == old(self).owners(),
+            final(self).instance_id() == old(self).instance_id(),
+            final(self).outstanding() == old(self).outstanding(),
             final(self).pool.size() == old(self).pool.size(),
             final(self).cache.links() == old(self).cache.links(),
             final(self).cache.queue() == old(self).cache.queue().remove_value(id),
@@ -335,7 +326,8 @@ impl KVCacheManager {
             old(self).pool.valid(id), old(self).pool.refs(id) > 0,
         ensures
             final(self).storage_consistent(),
-            final(self).owners() == old(self).owners(),
+            final(self).instance_id() == old(self).instance_id(),
+            final(self).outstanding() == old(self).outstanding(),
             final(self).pool.size() == old(self).pool.size(),
             final(self).cache.links() == old(self).cache.links(),
             final(self).pool.refs(id) + 1 == old(self).pool.refs(id),
@@ -352,27 +344,27 @@ impl KVCacheManager {
         }
     }
 
-    /// Attach live blocks or current prefix hits to an owner.
+    /// Pin live blocks or current prefix hits before allocating writable blocks.
     #[verifier::loop_isolation(false)]
-    pub fn touch(&mut self, owner: OwnerId, index: usize, ids: &[BlockId])
+    fn pin_blocks(&mut self, ids: &[BlockId])
         requires
-            old(self).consistent(), old(self).pool().can_touch(ids@),
-            old(self).slots(owner).len() <= index, index + ids.len() <= usize::MAX,
+            old(self).storage_consistent(),
+            old(self).pool().can_touch(ids@),
         ensures
-            final(self).consistent(),
-            final(self).owners().remove(owner) == old(self).owners().remove(owner),
-            appended(old(self).slots(owner), final(self).slots(owner), index, ids@),
-            final(self).pool().gained(&old(self).pool(), ids@),
+            final(self).storage_consistent(),
+            final(self).instance_id() == old(self).instance_id(),
+            final(self).outstanding() == old(self).outstanding(),
             final(self).pool().size() == old(self).pool().size(),
             final(self).cache().links() == old(self).cache().links(),
+            final(self).pool().gained(&old(self).pool(), ids@),
     {
-        assert!(index >= self.blocks(owner).len() && ids.len() <= usize::MAX - index);
         broadcast use vstd::seq_lib::to_multiset_contains;
         let mut i = 0;
         while i < ids.len()
             invariant
                 i <= ids.len(), self.storage_consistent(),
-                self.owners() == old(self).owners(),
+                self.instance_id() == old(self).instance_id(),
+                self.outstanding() == old(self).outstanding(),
                 self.pool().size() == old(self).pool().size(),
                 self.cache().links() == old(self).cache().links(),
                 self.pool().gained(&old(self).pool(), ids@.take(i as int)),
@@ -384,90 +376,40 @@ impl KVCacheManager {
             i += 1;
         }
         assert(ids@.take(i as int) == ids@);
-        append(&mut self.owner_to_blocks, owner, index, ids);
     }
 
-    /// Release one slot in place. The returned ID carries no reference.
-    pub fn remove(&mut self, owner: OwnerId, index: usize) -> (result: Option<BlockId>)
-        requires old(self).consistent(),
-        ensures
-            final(self).consistent(),
-            final(self).owners().remove(owner) == old(self).owners().remove(owner),
-            final(self).pool().size() == old(self).pool().size(),
-            final(self).cache().links() == old(self).cache().links(),
-            removed(old(self).slots(owner), final(self).slots(owner), index, result),
-    {
-        let id = take_slot(&mut self.owner_to_blocks, owner, index);
-        if let Some(b) = id {
-            proof { self.pool.live_is_valid(b); }
-            self.free_one(b);
-        }
-        id
-    }
-
-    /// Release all remaining references held by an owner.
+    /// The last release makes a published block evictable and any other block free.
     #[verifier::loop_isolation(false)]
-    pub fn free(&mut self, owner: OwnerId)
-        requires old(self).consistent(),
+    fn release_blocks(&mut self, ids: &[BlockId])
+        requires
+            old(self).storage_consistent(),
+            old(self).pool().can_free(ids@),
         ensures
-            final(self).consistent(),
-            final(self).owners() == old(self).owners().remove(owner),
+            final(self).storage_consistent(),
+            final(self).instance_id() == old(self).instance_id(),
+            final(self).outstanding() == old(self).outstanding(),
             final(self).pool().size() == old(self).pool().size(),
             final(self).cache().links() == old(self).cache().links(),
+            old(self).pool().gained(&final(self).pool(), ids@),
     {
-        let Some(slots) = self.owner_to_blocks.remove(&owner) else {
-            return;
-        };
-        proof {
-            split_row(old(self).owners(), owner);
-            assert(slots@ == old(self).slots(owner));
-            assert forall|b: BlockId| #[trigger] self.pool.refs(b) ==
-                self.actual_refs(b) + slots@.to_multiset().count(Some(b)) by {}
-        }
         broadcast use vstd::seq_lib::to_multiset_contains;
         let mut i = 0;
-        while i < slots.len()
+        while i < ids.len()
             invariant
-                i <= slots.len(), self.storage_consistent(),
-                self.owners() == old(self).owners().remove(owner),
-                self.pool.size() == old(self).pool.size(),
-                self.cache.links() == old(self).cache.links(),
-                forall|b: BlockId| #[trigger] self.pool.refs(b)
-                    + slots@.take(i as int).to_multiset().count(Some(b))
-                    == old(self).pool.refs(b),
-            decreases slots.len() - i,
+                i <= ids.len(), self.storage_consistent(),
+                self.instance_id() == old(self).instance_id(),
+                self.outstanding() == old(self).outstanding(),
+                self.pool().size() == old(self).pool().size(),
+                self.cache().links() == old(self).cache().links(),
+                old(self).pool().gained(&self.pool(), ids@.take(i as int)),
+            decreases ids.len() - i,
         {
-            proof { crate::pool::count_step(slots@, i as int); }
-            if let Some(id) = slots[i] {
-                proof {
-                    assert(old(self).pool.refs(id)
-                        >= slots@.to_multiset().count(Some(id)));
-                    self.pool.live_is_valid(id);
-                }
-                self.free_one(id);
-            }
+            let id = ids[i];
+            proof { crate::pool::count_step(ids@, i as int); }
+            self.free_one(id);
             i += 1;
         }
-        assert(slots@.take(i as int) == slots@);
-    }
-
-    /// The caller holds a reference and has completed all writes to this block.
-    pub fn publish(&mut self, key: CacheKey, id: BlockId)
-        requires
-            old(self).consistent(),
-            old(self).pool().valid(id), old(self).pool().refs(id) > 0,
-        ensures
-            final(self).consistent(),
-            final(self).owners() == old(self).owners(),
-            final(self).pool() == old(self).pool(),
-            final(self).cache().queue() == old(self).cache().queue(),
-            final(self).cache().hits(key.deep_view()).contains(id),
-    {
-        assert!(self.block(id).unwrap().ref_cnt() > 0);
-        self.cache.publish(key, id);
-        assert forall|b: BlockId| self.cache.cached(b) implies self.pool.valid(b) by {
-            if b != id { assert(old(self).cache.cached(b)); }
-        }
+        assert(ids@.take(i as int) == ids@);
     }
 
     /// Invalidate this block's aliases without releasing any live references.
@@ -476,7 +418,8 @@ impl KVCacheManager {
             old(self).consistent(),
         ensures
             final(self).consistent(),
-            final(self).owners() == old(self).owners(),
+            final(self).outstanding() == old(self).outstanding(),
+            final(self).instance_id() == old(self).instance_id(),
             final(self).pool().size() == old(self).pool().size(),
             forall|b: BlockId| final(self).pool().refs(b) == old(self).pool().refs(b),
             final(self).pool().stack() == if old(self).cache().queue().contains(id) {
@@ -501,5 +444,123 @@ impl KVCacheManager {
 impl KVCacheManager {
     pub fn lookup(&self, key: &CacheKey) -> impl Iterator<Item = BlockId> + '_ {
         self.cache.lookup(key)
+    }
+}
+
+#[verus_verify]
+impl KVCacheManager {
+    /// Allocate fresh blocks, reclaiming only the shortfall.
+    #[verus_spec(result =>
+        with -> permits: Tracked<Permits>
+        requires old(self).consistent()
+        ensures
+            final(self).consistent(),
+            final(self).instance_id() == old(self).instance_id(),
+            final(self).pool().size() == old(self).pool().size(),
+            final(self).allocation(old(self), n, result),
+            permits@.instance_id() == final(self).instance_id(),
+            permits@.multiset() == if result.is_some() {
+                result.unwrap()@.to_multiset()
+            } else { Multiset::empty() },
+    )]
+    pub fn allocate(&mut self, n: usize) -> Option<Vec<BlockId>> {
+        let result = self.allocate_blocks(n);
+        proof_decl! {
+            let tracked permits = if result.is_some() {
+                self.instance.borrow().issue(
+                    result.unwrap()@.to_multiset(), self.outstanding.borrow_mut(),
+                )
+            } else {
+                Permits::empty(self.instance_id())
+            };
+        }
+        proof_with!(|= Tracked(permits));
+        result
+    }
+
+    /// Acquire one reference per occurrence, including idle prefix hits.
+    #[verus_spec(
+        with -> permits: Tracked<Permits>
+        requires old(self).consistent(), old(self).pool().can_touch(ids@)
+        ensures
+            final(self).consistent(),
+            final(self).instance_id() == old(self).instance_id(),
+            final(self).matches_batch(permits@, ids@),
+            final(self).pool().size() == old(self).pool().size(),
+            final(self).cache().links() == old(self).cache().links(),
+            final(self).pool().gained(&old(self).pool(), ids@),
+    )]
+    pub fn touch(&mut self, ids: &[BlockId]) {
+        proof_decl! {
+            let tracked permits = self.instance.borrow().issue(
+                ids@.to_multiset(), self.outstanding.borrow_mut(),
+            );
+        }
+        proof_with!(|= Tracked(permits));
+        self.pin_blocks(ids)
+    }
+
+    /// Return exactly the references in this batch, in the supplied order.
+    #[verus_spec(
+        with Tracked(permits): Tracked<Permits>
+        requires old(self).consistent(), old(self).matches_batch(permits, ids@)
+        ensures
+            final(self).consistent(),
+            final(self).instance_id() == old(self).instance_id(),
+            final(self).pool().size() == old(self).pool().size(),
+            final(self).cache().links() == old(self).cache().links(),
+            old(self).pool().gained(&final(self).pool(), ids@),
+    )]
+    pub fn free(&mut self, ids: &[BlockId]) {
+        proof! {
+            self.instance.borrow().redeem(
+                ids@.to_multiset(), self.outstanding.borrow_mut(), permits,
+            );
+            assert forall|id: BlockId| #[trigger] ids@.contains(id) implies
+                self.pool.valid(id)
+                    && ids@.to_multiset().count(id) <= self.pool.refs(id) by {
+                vstd::seq_lib::to_multiset_contains(ids@, id);
+                self.pool.live_is_valid(id);
+            }
+        }
+        self.release_blocks(ids);
+        proof! {
+            assert forall|b: BlockId| #[trigger] self.pool.refs(b)
+                == self.outstanding().count(b) by {
+                assert(old(self).pool.refs(b)
+                    == self.pool.refs(b) + ids@.to_multiset().count(b));
+            }
+        }
+    }
+
+    /// The caller has completed all writes and still holds a reference.
+    #[verus_spec(
+        with Tracked(permits): Tracked<&Permits>
+        requires
+            old(self).consistent(), permits.instance_id() == old(self).instance_id(),
+            permits.multiset().count(id) > 0,
+        ensures
+            final(self).consistent(),
+            final(self).outstanding() == old(self).outstanding(),
+            final(self).instance_id() == old(self).instance_id(),
+            final(self).pool() == old(self).pool(),
+            final(self).cache().queue() == old(self).cache().queue(),
+            final(self).cache().hits(key.deep_view()).contains(id),
+    )]
+    pub fn publish(&mut self, key: CacheKey, id: BlockId) {
+        proof! {
+            self.instance.borrow().covers(
+                permits.multiset(), self.outstanding.borrow(), permits,
+            );
+            self.pool.live_is_valid(id);
+        }
+        assert!(self.block(id).unwrap().ref_cnt() > 0);
+        self.cache.publish(key, id);
+        proof! {
+            assert forall|b: BlockId| self.cache.cached(b) implies
+                self.pool.valid(b) by {
+                if b != id { assert(old(self).cache.cached(b)); }
+            }
+        }
     }
 }

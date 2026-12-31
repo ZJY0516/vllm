@@ -9,6 +9,7 @@ verify = true
 
 [dependencies]
 hashlink.workspace = true
+verus_state_machines_macros.workspace = true
 vstd.workspace = true
 
 [lints]

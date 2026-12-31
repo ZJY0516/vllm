@@ -7,8 +7,8 @@
 | [Block](spec/DESIGN.md#1-block) | 物理编号和引用计数 |
 | [BlockPool](spec/DESIGN.md#3-blockpool) | 物理块分配、引用计数和空闲栈 |
 | [PrefixCache](spec/DESIGN.md#4-prefixcache) | 前缀查询、发布和驱逐候选 |
-| [KVCacheManager](spec/DESIGN.md#5-kvcachemanager) | 管理块的引用归属，协调物理池和前缀索引 |
+| [KVCacheManager](spec/DESIGN.md#5-kvcachemanager) | 协调物理块的引用计数和前缀复用 |
 
-[引用持有者](spec/DESIGN.md#2-引用持有者) 说明每份引用的归属。
+[引用凭证](spec/DESIGN.md#2-引用凭证) 说明调用方如何取得、转移和归还引用。
 [调用示例](spec/DESIGN.md#prefill-命中前缀decode-扩展尾部) 覆盖前缀命中、分配和 Offload。
-[引用计数证明](spec/DESIGN.md#引用计数等于实际持有次数) 说明 Verus 如何核对持有者映射与物理块计数。
+[引用计数证明](spec/DESIGN.md#引用计数等于未归还的凭证数) 说明 Verus 如何核对凭证与物理块计数。

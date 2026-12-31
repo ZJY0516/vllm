@@ -53,11 +53,13 @@ proof fn split_unique<T>(a: Seq<T>, b: Seq<T>)
 
 mod candidates;
 mod manager;
-mod ownership;
+#[cfg(verus_keep_ghost)]
+mod permits;
 mod pool;
 mod prefix;
 
 pub use manager::KVCacheManager;
-pub use ownership::OwnerId;
+#[cfg(verus_keep_ghost)]
+pub use permits::Permits;
 pub use pool::{Block, BlockPool};
 pub use prefix::{CacheKey, PrefixCache};
