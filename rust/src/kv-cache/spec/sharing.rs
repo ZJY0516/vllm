@@ -58,12 +58,12 @@ pub ghost struct Event {
 pub type Context = spec_fn(int) -> Keys;
 
 impl World {
-    // Pins outside the request collection remain with their holders.
-    pub open spec fn valid(self, pins: Batch) -> bool {
+    // Physical references owned independently of all request bindings.
+    pub open spec fn valid(self, outside: Batch) -> bool {
         &&& self.pool.valid()
         &&& forall|i: int| 0 <= i < self.requests.len() ==>
             #[trigger] self.requests[i].valid()
-        &&& self.pool.refs == sum(self.requests).add(pins)
+        &&& self.pool.refs == sum(self.requests).add(outside)
     }
 
     pub open spec fn step(self, ctx: Context, e: Event) -> bool {
@@ -77,7 +77,7 @@ impl World {
         )
     }
 
-    pub open spec fn contract(self, ctx: Context, e: Event, pins: Batch) -> bool {
+    pub open spec fn contract(self, ctx: Context, e: Event, outside: Batch) -> bool {
         let i = e.index;
         let next = e.after.requests;
         &&& 0 <= i < self.requests.len()
@@ -86,27 +86,27 @@ impl World {
             #[trigger] next[j] == self.requests[j]
         &&& e.op.contract(
             self.pool, self.requests[i], ctx(i), e.reply, e.after.pool, next[i],
-            sum(self.requests).sub(self.requests[i].held()).add(pins),
+            sum(self.requests).sub(self.requests[i].held()).add(outside),
         )
     }
 
-    pub proof fn step_iff(self, ctx: Context, e: Event, pins: Batch)
-        requires self.valid(pins),
+    pub proof fn step_iff(self, ctx: Context, e: Event, outside: Batch)
+        requires self.valid(outside),
         ensures
-            self.step(ctx, e) == self.contract(ctx, e, pins),
-            self.step(ctx, e) ==> e.after.valid(pins),
+            self.step(ctx, e) == self.contract(ctx, e, outside),
+            self.step(ctx, e) ==> e.after.valid(outside),
             self.step(ctx, e) ==> e.after.pool.blocks == self.pool.blocks,
             self.step(ctx, e) ==> forall|j: int| 0 <= j < self.requests.len() ==>
                 #[trigger] e.after.requests[j].lengths.len()
                     == self.requests[j].lengths.len(),
     {
-        if self.step(ctx, e) || self.contract(ctx, e, pins) {
+        if self.step(ctx, e) || self.contract(ctx, e, outside) {
             let i = e.index;
             let qs = self.requests;
             let q = qs[i];
             let next = e.after.requests;
             let u = next[i];
-            let others = sum(qs).sub(q.held()).add(pins);
+            let others = sum(qs).sub(q.held()).add(outside);
             assert(next =~= qs.update(i, u));
             replace(qs, i, u);
             assert(self.pool.refs =~= q.held().add(others));
@@ -116,7 +116,7 @@ impl World {
             composition::preserves(
                 self.pool, q, ctx(i), e.op, e.reply, e.after.pool, u, others,
             );
-            assert(e.after.pool.refs =~= sum(next).add(pins));
+            assert(e.after.pool.refs =~= sum(next).add(outside));
             assert forall|j: int| 0 <= j < next.len() implies
                 #[trigger] next[j].valid() by {
                 if i != j {
@@ -159,8 +159,8 @@ pub proof fn start(pool: State, n: nat, count: nat, groups: nat) -> (w: World)
     World { pool, requests: qs }
 }
 
-pub proof fn total(w: World, ctx: Context, i: int, op: Op, pins: Batch)
-    requires w.valid(pins), 0 <= i < w.requests.len(),
+pub proof fn total(w: World, ctx: Context, i: int, op: Op, outside: Batch)
+    requires w.valid(outside), 0 <= i < w.requests.len(),
     ensures op.allowed(w.pool, w.requests[i], ctx(i)) ==
         (exists|r: Reply, t: World|
             #[trigger] w.step(ctx, Event { index: i, op, reply: r, after: t })),
@@ -188,25 +188,25 @@ pub open spec fn run(w: World, ctx: Context, es: Seq<Event>, end: World) -> bool
 }
 
 pub open spec fn conforms(
-    w: World, ctx: Context, es: Seq<Event>, end: World, pins: Batch,
+    w: World, ctx: Context, es: Seq<Event>, end: World, outside: Batch,
 ) -> bool
     decreases es.len(),
 {
     if es.len() == 0 {
         w == end
     } else {
-        w.contract(ctx, es[0], pins)
-            && conforms(es[0].after, ctx, es.drop_first(), end, pins)
+        w.contract(ctx, es[0], outside)
+            && conforms(es[0].after, ctx, es.drop_first(), end, outside)
     }
 }
 
 pub proof fn history_iff(
-    w: World, ctx: Context, es: Seq<Event>, end: World, pins: Batch,
+    w: World, ctx: Context, es: Seq<Event>, end: World, outside: Batch,
 )
-    requires w.valid(pins),
+    requires w.valid(outside),
     ensures
-        run(w, ctx, es, end) == conforms(w, ctx, es, end, pins),
-        run(w, ctx, es, end) ==> end.valid(pins),
+        run(w, ctx, es, end) == conforms(w, ctx, es, end, outside),
+        run(w, ctx, es, end) ==> end.valid(outside),
         run(w, ctx, es, end) ==> end.pool.blocks == w.pool.blocks,
         run(w, ctx, es, end) ==> end.requests.len() == w.requests.len(),
         run(w, ctx, es, end) ==> forall|j: int| 0 <= j < w.requests.len() ==>
@@ -214,9 +214,9 @@ pub proof fn history_iff(
     decreases es.len(),
 {
     if es.len() > 0 {
-        w.step_iff(ctx, es[0], pins);
+        w.step_iff(ctx, es[0], outside);
         if w.step(ctx, es[0]) {
-            history_iff(es[0].after, ctx, es.drop_first(), end, pins);
+            history_iff(es[0].after, ctx, es.drop_first(), end, outside);
         }
     }
 }
@@ -231,9 +231,9 @@ impl World {
             && self.requests[i].slots[p] == b ==> ctx(i)(p) == k
     }
 
-    pub proof fn occupied(self, pins: Batch, i: int, p: Pos)
+    pub proof fn occupied(self, outside: Batch, i: int, p: Pos)
         requires
-            self.valid(pins), 0 <= i < self.requests.len(),
+            self.valid(outside), 0 <= i < self.requests.len(),
             self.requests[i].slots.dom().contains(p),
         ensures
             self.pool.refs.count(self.requests[i].slots[p]) > 0,
@@ -246,11 +246,11 @@ impl World {
     }
 
     proof fn fresh_key(
-        self, pins: Batch, ctx: Context, e: Event, b: Block,
+        self, outside: Batch, ctx: Context, e: Event, b: Block,
         ps: Seq<Pos>, ids: Seq<Block>,
     )
         requires
-            self.valid(pins), self.step(ctx, e), self.contract(ctx, e, pins),
+            self.valid(outside), self.step(ctx, e), self.contract(ctx, e, outside),
             e.op == Op::Allocate(ps), e.reply == Reply::Allocation(Some(ids)),
             ids.contains(b),
         ensures exists|k: Key| e.after.agrees(ctx, b, k),
@@ -275,24 +275,26 @@ impl World {
                 assert(l == j);
             } else {
                 assert(self.requests[a].slots.dom().contains(p));
-                self.occupied(pins, a, p);
+                self.occupied(outside, a, p);
             }
         }
         assert(t.agrees(ctx, b, k));
     }
 
-    pub proof fn key_step(self, pins: Batch, ctx: Context, e: Event, b: Block, k: Key)
-        requires self.valid(pins), self.step(ctx, e), self.agrees(ctx, b, k),
+    pub proof fn key_step(
+        self, outside: Batch, ctx: Context, e: Event, b: Block, k: Key,
+    )
+        requires self.valid(outside), self.step(ctx, e), self.agrees(ctx, b, k),
         ensures exists|key: Key| e.after.agrees(ctx, b, key),
     {
-        self.step_iff(ctx, e, pins);
+        self.step_iff(ctx, e, outside);
         let i = e.index;
         let q = self.requests[i];
         let t = e.after;
         let u = t.requests[i];
         if let (Op::Allocate(ps), Reply::Allocation(Some(ids))) = (e.op, e.reply) {
             if ids.contains(b) {
-                self.fresh_key(pins, ctx, e, b, ps, ids);
+                self.fresh_key(outside, ctx, e, b, ps, ids);
                 return;
             }
         }
@@ -336,19 +338,19 @@ impl World {
 }
 
 proof fn key_history(
-    w: World, ctx: Context, es: Seq<Event>, end: World, pins: Batch, b: Block,
+    w: World, ctx: Context, es: Seq<Event>, end: World, outside: Batch, b: Block,
 )
     requires
-        w.valid(pins), run(w, ctx, es, end),
+        w.valid(outside), run(w, ctx, es, end),
         exists|k: Key| w.agrees(ctx, b, k),
     ensures exists|k: Key| end.agrees(ctx, b, k),
     decreases es.len(),
 {
     if es.len() > 0 {
         let k = choose|k: Key| w.agrees(ctx, b, k);
-        w.step_iff(ctx, es[0], pins);
-        w.key_step(pins, ctx, es[0], b, k);
-        key_history(es[0].after, ctx, es.drop_first(), end, pins, b);
+        w.step_iff(ctx, es[0], outside);
+        w.key_step(outside, ctx, es[0], b, k);
+        key_history(es[0].after, ctx, es.drop_first(), end, outside, b);
     }
 }
 

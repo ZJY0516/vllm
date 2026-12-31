@@ -17,6 +17,7 @@ pub mod reachability;
 pub mod release;
 pub mod request;
 pub mod sharing;
+pub mod task;
 
 verus! {
 

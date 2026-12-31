@@ -76,6 +76,18 @@ impl Backing {
         }
     }
 
+    // Logical removal needs no knowledge of which tasks hold physical IDs.
+    pub proof fn release_during_task(
+        self, other: Batch, task: Batch, uses: Set<Block>, remove: Set<Pos>,
+    )
+        requires self.valid(other.add(task)), super::task::covers(task, uses),
+        ensures
+            self.released(remove).valid(other.add(task)),
+            self.released(remove).pool.available().disjoint(uses),
+    {
+        self.effects(other.add(task), remove);
+    }
+
     pub open spec fn takes(self, keys: Keys, p: Pos, t: Backing) -> bool {
         &&& Op::Take(p).step(self.pool, self.req, keys, Reply::Done, t.pool, t.req)
         &&& t.initialized == self.initialized.remove(p)
@@ -135,10 +147,10 @@ impl Backing {
     }
 
     pub proof fn preserves_execution(
-        self, other: Batch, w: Work, pins: Set<Pos>, remove: Set<Pos>, g: nat, s: Step,
+        self, other: Batch, w: Work, remove: Set<Pos>, g: nat, s: Step,
     )
         requires
-            self.valid(other), self.req.safe(w, pins, remove),
+            self.valid(other), self.req.safe(w, remove),
             g < w.len(), w[g as int].step.start <= s.start,
             w[g as int].policy.valid(s), self.executable(g, w[g as int].policy, s),
         ensures self.released(remove).executable(g, w[g as int].policy, s),
@@ -157,32 +169,30 @@ impl Backing {
         }
     }
 
-    pub proof fn maximum(
-        self, other: Batch, w: Work, pins: Set<Pos>, remove: Set<Pos>,
-    )
-        requires self.valid(other), planning::valid(w), self.req.safe(w, pins, remove),
+    pub proof fn maximum(self, other: Batch, w: Work, remove: Set<Pos>)
+        requires self.valid(other), planning::valid(w), self.req.safe(w, remove),
         ensures
-            self.req.safe(w, pins, self.req.releasable(w, pins)),
+            self.req.safe(w, self.req.releasable(w)),
             self.released(remove).pool.available().subset_of(
-                self.released(self.req.releasable(w, pins)).pool.available(),
+                self.released(self.req.releasable(w)).pool.available(),
             ),
     {
-        let all = self.req.releasable(w, pins);
-        self.req.safe_iff(w, pins, all);
-        self.req.safe_iff(w, pins, remove);
+        let all = self.req.releasable(w);
+        self.req.safe_iff(w, all);
+        self.req.safe_iff(w, remove);
         self.effects(other, remove);
         self.effects(other, all);
     }
 
-    proof fn keeps_plan(self, other: Batch, w: Work, pins: Set<Pos>, remove: Set<Pos>)
-        requires self.valid(other), planning::valid(w), self.req.safe(w, pins, remove),
+    proof fn keeps_plan(self, other: Batch, w: Work, remove: Set<Pos>)
+        requires self.valid(other), planning::valid(w), self.req.safe(w, remove),
         ensures
             self.released(remove).missing(w) == self.missing(w),
             self.prerequisites(w) ==> self.released(remove).prerequisites(w),
     {
         let t = self.released(remove);
         self.effects(other, remove);
-        self.req.safe_iff(w, pins, remove);
+        self.req.safe_iff(w, remove);
         assert forall|p: Pos| #[trigger] remove.contains(p) implies
             !planning::targets(w).contains(p) by {
             let group = w[p.0 as int];
@@ -217,28 +227,28 @@ impl Backing {
     }
 
     // No search over safe subsets is necessary for one allocation.
-    pub proof fn optimal(self, other: Batch, w: Work, pins: Set<Pos>, keys: Keys)
+    pub proof fn optimal(self, other: Batch, w: Work, keys: Keys)
         requires self.valid(other), planning::valid(w),
-        ensures self.released(self.req.releasable(w, pins)).possible(w, keys) ==
-            (exists|r: Set<Pos>| #[trigger] self.req.safe(w, pins, r)
+        ensures self.released(self.req.releasable(w)).possible(w, keys) ==
+            (exists|r: Set<Pos>| #[trigger] self.req.safe(w, r)
                 && self.released(r).possible(w, keys)),
     {
-        let all = self.req.releasable(w, pins);
+        let all = self.req.releasable(w);
         let t = self.released(all);
-        self.req.safe_iff(w, pins, all);
-        if exists|r: Set<Pos>| #[trigger] self.req.safe(w, pins, r)
+        self.req.safe_iff(w, all);
+        if exists|r: Set<Pos>| #[trigger] self.req.safe(w, r)
             && self.released(r).possible(w, keys) {
-            let r = choose|r: Set<Pos>| #[trigger] self.req.safe(w, pins, r)
+            let r = choose|r: Set<Pos>| #[trigger] self.req.safe(w, r)
                 && self.released(r).possible(w, keys);
             let a = self.released(r);
-            self.maximum(other, w, pins, r);
+            self.maximum(other, w, r);
             self.effects(other, r);
             self.effects(other, all);
-            self.req.safe_iff(w, pins, r);
+            self.req.safe_iff(w, r);
             let rest = all.difference(r);
-            assert(a.req.releasable(w, pins) =~= rest);
-            a.req.safe_iff(w, pins, rest);
-            a.keeps_plan(other, w, pins, rest);
+            assert(a.req.releasable(w) =~= rest);
+            a.req.safe_iff(w, rest);
+            a.keeps_plan(other, w, rest);
             assert(a.released(rest).req.slots =~= t.req.slots);
             assert(a.released(rest).initialized =~= t.initialized);
             assert(a.released(rest).pool.refs =~= t.pool.refs);

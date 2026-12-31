@@ -57,6 +57,17 @@ impl CachePolicy {
         }
     }
 
+    // State i represents the checkpoint immediately before resuming at i + 1.
+    pub proof fn checkpoint_iff(self, n: nat, i: nat)
+        requires self.valid(next(n)), self.pattern == Pattern::Recurrent,
+        ensures self.expired(n, i) == (i + 1 < n),
+    {
+        assert(self.width == 1);
+        vstd::arithmetic::div_mod::lemma_div_by_multiple(
+            self.first(next(n)) as int, 1,
+        );
+    }
+
     // Every retained historical block has a witness in the very next query.
     // A block at or beyond the write cursor has a possible future write.
     pub proof fn live_witness(self, n: nat, i: nat)
@@ -152,29 +163,25 @@ impl CachePolicy {
 }
 
 // Use each group's earliest possible start, not its scheduled end or limit.
-// Pins are additional obligations supplied by the caller at this boundary.
 impl RequestKVState {
-    pub open spec fn releasable(self, w: Work, pins: Set<Pos>) -> Set<Pos> {
+    pub open spec fn releasable(self, w: Work) -> Set<Pos> {
         self.slots.dom().filter(|p: Pos| {
-            &&& !pins.contains(p)
             &&& p.0 < w.len()
             &&& w[p.0 as int].policy.expired(w[p.0 as int].step.start, p.1)
         })
     }
 
-    pub open spec fn safe(self, w: Work, pins: Set<Pos>, remove: Set<Pos>) -> bool {
+    pub open spec fn safe(self, w: Work, remove: Set<Pos>) -> bool {
         &&& remove.subset_of(self.slots.dom())
-        &&& remove.disjoint(pins)
         &&& forall|p: Pos| #[trigger] remove.contains(p) ==> {
             &&& p.0 < w.len()
             &&& !w[p.0 as int].policy.future_use(w[p.0 as int].step.start, p.1)
         }
     }
 
-    pub proof fn safe_iff(self, w: Work, pins: Set<Pos>, remove: Set<Pos>)
+    pub proof fn safe_iff(self, w: Work, remove: Set<Pos>)
         requires planning::valid(w),
-        ensures self.safe(w, pins, remove) ==
-            remove.subset_of(self.releasable(w, pins)),
+        ensures self.safe(w, remove) == remove.subset_of(self.releasable(w)),
     {
         assert forall|p: Pos| #[trigger] remove.contains(p) && p.0 < w.len()
             implies w[p.0 as int].policy.expired(w[p.0 as int].step.start, p.1)
