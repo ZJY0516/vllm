@@ -19,6 +19,12 @@ pub ghost struct Backing {
     pub initialized: Set<Pos>,
 }
 
+impl State {
+    pub open spec fn exclusive(self, b: Block) -> bool {
+        self.refs.count(b) == 1 && !self.cached(b)
+    }
+}
+
 impl Backing {
     pub open spec fn valid(self, others: Batch) -> bool {
         &&& composition::consistent(self.pool, self.req, others)
@@ -29,10 +35,7 @@ impl Backing {
         &&& self.req.slots.dom().contains(p)
         &&& match role {
             Role::Input => self.initialized.contains(p),
-            Role::Write | Role::Reserve => {
-                let b = self.req.slots[p];
-                self.pool.refs.count(b) == 1 && !self.pool.cached(b)
-            },
+            Role::Write | Role::Reserve => self.pool.exclusive(self.req.slots[p]),
         }
     }
 

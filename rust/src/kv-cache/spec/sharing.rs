@@ -127,19 +127,19 @@ impl World {
     }
 }
 
-proof fn empty_sum(qs: Requests, groups: nat)
+pub(super) proof fn empty_sum(qs: Requests)
     requires forall|i: int| 0 <= i < qs.len() ==>
-        #[trigger] qs[i] == RequestKVState::empty(groups),
+        #[trigger] qs[i].slots == Map::empty(),
     ensures sum(qs) == Batch::empty(),
     decreases qs.len(),
 {
     if qs.len() > 0 {
         qs[0].empty_held();
         assert forall|i: int| 0 <= i < qs.drop_first().len() implies
-            #[trigger] qs.drop_first()[i] == RequestKVState::empty(groups) by {
-            assert(qs[i + 1] == RequestKVState::empty(groups));
+            #[trigger] qs.drop_first()[i].slots == Map::empty() by {
+            assert(qs[i + 1].slots == Map::empty());
         }
-        empty_sum(qs.drop_first(), groups);
+        empty_sum(qs.drop_first());
         assert(sum(qs) =~= Batch::empty());
     }
 }
@@ -154,7 +154,7 @@ pub proof fn start(pool: State, n: nat, count: nat, groups: nat) -> (w: World)
     properties::initial_valid(pool, n);
     let qs = Seq::new(count, |_: int| RequestKVState::empty(groups));
     RequestKVState::empty(groups).empty_held();
-    empty_sum(qs, groups);
+    empty_sum(qs);
     assert(pool.refs =~= sum(qs).add(Batch::empty()));
     World { pool, requests: qs }
 }

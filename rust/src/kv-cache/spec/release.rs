@@ -184,7 +184,7 @@ impl Backing {
         self.effects(other, all);
     }
 
-    proof fn keeps_plan(self, other: Batch, w: Work, remove: Set<Pos>)
+    pub(super) proof fn keeps_plan(self, other: Batch, w: Work, remove: Set<Pos>)
         requires self.valid(other), planning::valid(w), self.req.safe(w, remove),
         ensures
             self.released(remove).missing(w) == self.missing(w),

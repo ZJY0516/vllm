@@ -6,9 +6,11 @@
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
+pub mod admission;
 pub mod axioms;
 pub mod composition;
 pub mod lifetime;
+pub mod manager;
 pub mod planning;
 pub mod policy;
 pub mod properties;
@@ -16,6 +18,7 @@ pub mod provision;
 pub mod reachability;
 pub mod release;
 pub mod request;
+pub mod session;
 pub mod sharing;
 pub mod task;
 

@@ -1,6 +1,7 @@
 # Rust KV Cache 设计与接口
 
-物理池的抽象行为与完备性证明见 [KVCacheManager 的数学语义](ADT.md)。
+调度、请求状态与物理池的组合见 [KVCacheManager 的数学语义](MANAGER.md)。
+物理池的抽象行为与完备性证明见[资源 ADT](ADT.md)。
 
 `vllm-kv-cache` 管理单线程调度下的完整块元数据。每个 `KVCacheManager`
 管理一个物理池和一份前缀索引。逻辑位置和异步任务的生命周期由上层管理。

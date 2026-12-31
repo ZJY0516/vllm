@@ -1,4 +1,6 @@
-# KVCacheManager 的抽象数据类型
+# KV Cache 物理资源 ADT
+
+这是 [KVCacheManager 组合语义](MANAGER.md) 中负责物理资源的一层。
 
 这个 ADT 描述一个物理池中完整 KV 块的元数据。调用串行发生，每次调用
 原子地返回结果并确定后继状态。[adt.rs](adt.rs) 定义允许的行为，
