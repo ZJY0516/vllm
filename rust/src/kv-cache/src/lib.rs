@@ -53,11 +53,11 @@ proof fn split_unique<T>(a: Seq<T>, b: Seq<T>)
 
 mod candidates;
 mod manager;
+mod ownership;
 mod pool;
 mod prefix;
-mod table;
 
 pub use manager::KVCacheManager;
+pub use ownership::{RequestId, TaskId};
 pub use pool::{Block, BlockPool};
 pub use prefix::{CacheKey, PrefixCache};
-pub use table::BlockTable;

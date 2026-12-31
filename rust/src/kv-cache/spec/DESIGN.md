@@ -1,11 +1,11 @@
 # Rust KV Cache 设计与接口
 
-`vllm-kv-cache` 管理单线程调度下的完整块元数据。三个模块只共用池内物理编号 `BlockId`。
-`KVCacheManager` 负责组合操作，并为每个物理池配一个独立的前缀索引。
+`vllm-kv-cache` 管理单线程调度下的完整块元数据。每个 `KVCacheManager`
+管理一个物理池、一份前缀索引、所有请求的逻辑位置和已登记的在途任务。
 
 | 模块 | 管理的关系 |
 | --- | --- |
-| `BlockTable` | 一个请求在一个缓存组内的逻辑位置 → 物理编号或空洞 |
+| `KVCacheManager` | 请求位置和在途任务 → 物理编号，协调引用变化 |
 | `BlockPool` | 物理编号 → `Block` 及其引用计数 |
 | `PrefixCache` | 前缀缓存键 → 持有该内容的物理编号集合 |
 
@@ -13,9 +13,9 @@
 
 物理块是否可分配、一个请求在什么位置使用它、它的内容能否命中前缀，是三个
 独立的问题。例如请求结束后，已缓存的块仍可命中。只有完全空闲的块不足时才回收它。
-此时 Offload 可以临时持有该块，整个过程都无需请求表。
+此时 Offload 可以临时持有该块，无需创建请求。
 
-本 crate 提供三个模块和单池 Manager。上层负责计算前缀哈希、选择缓存组、
+当前每个请求只有一条逻辑序列，`group_id` 只区分前缀键。上层负责计算前缀哈希、
 把 token 范围转换成逻辑块号，以及确认设备工作已完成。下文以省略方法体的
 Rust 签名描述接口，组合示例说明调度器如何使用它们。当前范围不含部分块命中、
 跨线程调度、GPU 存储分配或 Python 绑定。
@@ -42,33 +42,31 @@ impl Block {
 持有引用。复制编号、读取 `&Block` 和查询前缀索引都不改变计数。
 物理块空闲时记录依然存在，计数为零。
 
-## 2. BlockTable
+## 2. 请求与在途任务
+
+[KVCacheManager](../src/manager.rs) 私有地持有两张映射。一个请求编号在当前池中
+对应一条逻辑块序列。调度器可以把外部请求 ID 映射成池内的整数编号。
 
 ```rust
-impl BlockTable {
-    pub fn new() -> Self;
-    pub fn len(&self) -> usize;
-    pub fn is_empty(&self) -> bool;
-    pub fn get(&self, index: usize) -> Option<BlockId>;
-    pub fn slots(&self) -> &[Option<BlockId>];
+pub type RequestId = usize;
+pub type TaskId = usize;
 
-    pub fn append(&mut self, index: usize, ids: &[BlockId]);
-    pub fn remove(&mut self, index: usize) -> Option<BlockId>;
+pub struct KVCacheManager {
+    pool: BlockPool,
+    cache: PrefixCache,
+    req_to_blocks: HashMap<RequestId, Vec<Option<BlockId>>>,
+    in_flight: HashMap<TaskId, Vec<BlockId>>,
 }
 ```
 
-[块表](../src/table.rs) 只保存 `Vec<Option<BlockId>>`。可独立创建空表。所有操作只改变或读取映射，
-不检查编号所属的池，也不改变引用计数。
-
-- `len` 和 `slots` 包含空洞。`get` 对空洞或越界返回 `None`。
-- `append` 要求 `index >= len()` 且 `index + ids.len()` 不溢出。从旧表尾到
-  `index` 之间补空洞，再按输入顺序追加编号。例如空表调用
-  `append(2, &[a, b])` 得到 `[None, None, Some(a), Some(b)]`。
-- `remove` 移出编号并留下空洞，不改变长度或其他逻辑位置。空洞或越界返回
-  `None`。移出编号后，调用方接管原引用。
-
-`is_empty` 表示逻辑长度为零。删除最后一个有效映射后，已占用的逻辑位置仍然存在。
-同一张表的逻辑长度单调不减。已有映射只能被移除，移除后不能重新填充。
+- `req_to_blocks[req][i]` 是请求在逻辑位置 i 使用的物理块。`Some(id)` 持有一份引用，
+  `None` 表示空洞。任意两个请求可以在各自的位置引用同一个完整只读块。
+- `in_flight[task]` 保存一次异步任务独立持有的编号。两个映射的编号空间独立，
+  请求 7 和任务 7 可以同时存在。任务开始时转入整个编号向量，结束时按原记录释放。
+- 每次出现都计数。例如请求 A 持有 `[Some(b), None]`，请求 B 持有 `[Some(b)]`，
+  任务 C 持有 `[b, b]`，则 b 的引用计数为 4。释放 A 和 B 后还剩 2，完成 C 后归零。
+- 上层通过 `blocks(req)` 借用只读切片。复制编号、返回分配结果、向 GPU 传递映射
+  都不增加引用。需要延长块的生命周期时，先登记独立任务再移除请求引用。
 
 ## 3. BlockPool
 
@@ -149,27 +147,45 @@ impl PrefixCache {
 `lookup` 只探测。真正命中时，Manager 通过 `touch` 移除候选。再次归零时
 加入末尾。仅在需要新块且空闲栈容量不足时，从最早归还的候选开始回收。
 
-## 5. 上层如何组合接口
-
-[KVCacheManager](../src/manager.rs) 管理一个物理池及其前缀索引。请求表由
-调度器持有。启用缓存时，所有引用和索引变更都由 Manager 协调。
+## 5. KVCacheManager
 
 ```rust
 impl KVCacheManager {
     pub fn new(num_blocks: usize) -> Self;
     pub fn block(&self, id: BlockId) -> Option<&Block>;
+    pub fn blocks(&self, req: RequestId) -> &[Option<BlockId>];
     pub fn num_free(&self) -> usize;
     pub fn num_evictable(&self) -> usize;
     pub fn num_available(&self) -> usize;
 
-    pub fn allocate(&mut self, n: usize) -> Option<Vec<BlockId>>;
-    pub fn touch(&mut self, ids: &[BlockId]);
-    pub fn free(&mut self, ids: &[BlockId]);
+    pub fn allocate(
+        &mut self, req: RequestId, index: usize, n: usize,
+    ) -> Option<Vec<BlockId>>;
+    pub fn touch(&mut self, req: RequestId, index: usize, ids: &[BlockId]);
+    pub fn remove(&mut self, req: RequestId, index: usize) -> Option<BlockId>;
+    pub fn free(&mut self, req: RequestId);
+
+    pub fn start_task(&mut self, task: TaskId, ids: Vec<BlockId>) -> bool;
+    pub fn finish_task(&mut self, task: TaskId) -> bool;
+
     pub fn lookup(&self, key: &CacheKey) -> impl Iterator<Item = BlockId> + '_;
     pub fn publish(&mut self, key: CacheKey, id: BlockId);
     pub fn evict(&mut self, id: BlockId);
 }
 ```
+
+### 请求和任务的生命周期
+
+- `allocate(req, index, n)` 分配新块并写入请求。`touch(req, index, ids)`
+  按给定顺序绑定已有引用的块或当前前缀命中块。两个方法都要求 `index` 不小于
+  当前逻辑长度，且追加后的长度能用 `usize` 表示。跳过的位置补 `None`。
+- `blocks(req)` 对未知请求返回空切片。`remove(req, index)` 释放指定位置，
+  留下不可重新绑定的空洞。返回的编号不携带引用。空洞或越界返回 `None`。
+- `free(req)` 删除整条请求记录，按逻辑位置顺序释放非空引用。未知请求无效果。
+  请求结束后可以从位置零重新使用该请求编号。
+- `start_task(task, ids)` 独立持有使用中或可驱逐的块。任务编号已在使用时返回
+  `false`，原记录和计数不变。`finish_task(task)` 释放该任务的所有引用，
+  未登记的任务返回 `false`。调用方须确保旧完成通知不会误用新任务的编号。
 
 每次调度操作结束时，每个块恰好处于一种状态。
 
@@ -180,13 +196,13 @@ impl KVCacheManager {
 | 完全空闲 | 零 | 无 | 计入 `num_free()` |
 
 ```text
-ref_cnt = 请求表中该编号出现的次数 + 在途任务独立持有的引用数
+ref_cnt = 请求槽位中该编号出现的次数 + 在途任务独立持有的引用数
 num_available = num_free + num_evictable
 ```
 
 - 持有引用且整个块已写完时才能 `publish`。共享块只读，独占块若要覆盖
   已发布的内容，须先调用 `evict`。
-- 最后一次 `free` 时，有缓存键的块进入驱逐候选集合。其他块直接回到空闲栈。
+- 最后一份引用释放时，有缓存键的块进入驱逐候选集合。其他块直接回到空闲栈。
 - `touch` 可以增加已有引用，也可以重新占用命中的可驱逐块。完全空闲的块
   没有可复用的内容，对它调用 `touch` 会触发 panic。
 - 显式 `evict(id)` 清除该块的所有键。可驱逐块立即回到空闲栈。使用中的块
@@ -194,7 +210,7 @@ num_available = num_free + num_evictable
 
 ### 只回收缺少的块
 
-`allocate(n)` 先检查总容量。若 `n > num_available()`，返回 `None`，
+`allocate(req, index, n)` 先检查总容量。若 `n > num_available()`，返回 `None`，
 保留所有引用、缓存键及驱逐顺序。否则只回收 `max(0, n - num_free())` 个候选。
 每个候选先清除所有键，再进入空闲栈。最后由池一次取出 n 个块。
 
@@ -203,12 +219,14 @@ num_available = num_free + num_evictable
 
 ### Prefill 命中前缀，decode 扩展尾部
 
-调度时先确认命中和容量，再 `touch` 所有命中块，最后分配新块。所需容量等于
-命中列表中不同的可驱逐物理块数加上新增块数。多个副本可选时，优先复用使用中的块。
-下面以一个前缀块和两个新块为例。
+先选中命中块并检查容量，再调用 `touch`，最后分配新块。新增块和命中列表中
+去重后的可驱逐块都会占用可用容量。多个副本可选时，优先复用已有引用的块。
+下例为新请求绑定一个前缀块，再分配两个新块。
 
 ```rust
-fn prefill(manager: &mut KVCacheManager, key: &CacheKey) -> Option<BlockTable> {
+fn prefill(
+    manager: &mut KVCacheManager, req: RequestId, key: &CacheKey,
+) -> Option<Vec<BlockId>> {
     let hit = manager.lookup(key)
         .min_by_key(|&id| manager.block(id).unwrap().ref_cnt() == 0)?;
     let needed = 2 + usize::from(manager.block(hit)?.ref_cnt() == 0);
@@ -216,69 +234,72 @@ fn prefill(manager: &mut KVCacheManager, key: &CacheKey) -> Option<BlockTable> {
         return None;
     }
 
-    manager.touch(&[hit]);
-    let fresh = manager.allocate(2).expect("capacity checked");
-    let mut table = BlockTable::new();
-    table.append(0, &[hit]);
-    table.append(1, &fresh);
-    Some(table)
-}
-
-// 调用方已确认设备不再访问该请求的块。
-fn finish(manager: &mut KVCacheManager, table: BlockTable) {
-    let ids: Vec<_> = table.slots().iter().flatten().copied().collect();
-    manager.free(&ids);
+    manager.touch(req, 0, &[hit]);
+    manager.allocate(req, 1, 2)
 }
 ```
 
-`lookup` 不占用块。若探测后可能发生驱逐或复用，上层须在 `touch` 前重新确认
-键与编号仍然匹配。多个组共用一个池时，先汇总各组需求并保护所有命中块，
-再分配新块。容量不足或未命中时，上例直接返回，池和索引保持原状。
+`lookup` 不增加引用。若探测后可能发生驱逐或复用，上层须在绑定前重新确认
+键与编号仍然匹配。上例在未命中或容量不足时保持原状态。一般情况下，多次
+Manager 调用分别生效，后续分配失败不会撤销先前成功的 `touch`。
 
 | 推理场景 | 上层操作 |
 | --- | --- |
-| Decode 跨过块边界 | `allocate` 后从表尾 `append`，已有块无需再次 `touch` |
-| 请求分叉 | 对共享的完整只读块调用 `touch`，再将编号追加到子请求的表 |
-| 滑动窗口前移 | `remove` 移出旧编号，确认设备不再访问后 `free` |
-| 请求完成、抢占或取消 | 消费整张表，将每个非空位置的引用释放或转交给在途任务 |
+| Decode 跨过块边界 | 在 `blocks(req).len()` 处调用 `allocate` |
+| 请求分叉 | 用子请求编号调用 `touch` 绑定共享的完整只读块 |
+| 滑动窗口前移 | 确认设备不再依赖该位置的请求引用后调用 `remove` |
+| 请求完成、抢占或取消 | 确认独立任务已登记且请求不再使用这些块后调用 `free(req)` |
 
-### Offload 独立持有可驱逐的缓存块
-
-即使所有请求都已结束，Offload 仍可选中一个缓存块。传输期间需保护该块，
-整个过程无需创建请求表。
+### Offload 跨越请求结束
 
 ```rust
 fn offload(key: CacheKey) {
     let mut manager = KVCacheManager::new(1);
-    let ids = manager.allocate(1).unwrap();
-    manager.publish(key.clone(), ids[0]);
-    manager.free(&ids);
-    assert_eq!(manager.num_free(), 0);
+    let id = manager.allocate(1, 0, 1).unwrap()[0];
+    manager.publish(key.clone(), id);
+    assert!(manager.start_task(7, vec![id]));
+    assert_eq!(manager.block(id).unwrap().ref_cnt(), 2);
+
+    manager.free(1);
+    assert_eq!(manager.block(id).unwrap().ref_cnt(), 1);
+    assert!(manager.allocate(2, 0, 1).is_none());
+
+    // 设备确认任务 7 已完成。
+    assert!(manager.finish_task(7));
+    assert_eq!(manager.block(id).unwrap().ref_cnt(), 0);
     assert_eq!(manager.num_evictable(), 1);
-
-    let src = manager.lookup(&key).next().unwrap();
-    manager.touch(&[src]);
-    assert!(manager.allocate(1).is_none());
-
-    // 收到传输完成通知后归还。旧前缀仍可命中。
-    manager.free(&[src]);
-    assert_eq!(manager.lookup(&key).next(), Some(src));
-
-    // 没有完全空闲的块，分配给新内容时才驱逐旧前缀。
-    let next = manager.allocate(1).unwrap();
+    assert_eq!(manager.lookup(&key).next(), Some(id));
+    assert_eq!(manager.allocate(2, 0, 1).unwrap(), [id]);
     assert!(manager.lookup(&key).next().is_none());
-    manager.free(&next);
+    manager.free(2);
 }
 ```
 
-如果任务直接接管了请求移出的引用，就只需延迟 `free`。只有新增一份独立引用时
-才调用 `touch`。直接丢弃非空表或传输记录会漏减计数，取消路径也必须回收引用。
-
 ## 验证范围
 
-[块表](../src/table.rs) 的 Verus 规格将实际存储映射到 `Seq<Option<BlockId>>`。
-`append` 的后置条件分别约束原有位置、补齐的空洞和追加的编号。`remove` 的
-后置条件只允许目标位置变为空洞。两者共同保证已有逻辑位置不会被重新绑定。
+### 引用计数等于实际持有次数
+
+[所有权证明](../src/ownership.rs) 将每个 Rust `HashMap` 的数学视图中所有向量的
+元素按出现次数相加，得到多重集合 `occurrences`。定义只依赖两个实际字段。
+没有运行时影子计数，也没有从 `ref_cnt` 反推引用关系。
+
+```text
+actual_refs(b) = occurrences(req_to_blocks).count(Some(b))
+               + occurrences(in_flight).count(b)
+
+∀ b. pool.refs(b) = actual_refs(b)
+```
+
+`split_row` 对有限映射的大小归纳，证明任意一行的贡献都能从总数中单独分离。
+修改请求或任务只需证明这一行改变了多少次引用，并保证其他行不变。
+`None` 不会匹配 `Some(b)`，所以补空洞、重复移除空洞都不影响计数。
+这些计算只在验证时使用。
+
+[Manager](../src/manager.rs) 的 `consistent()` 在存储不变量上增加上述等式。
+`block(id)` 的后置条件将实际返回的块计数与 `actual_refs(id)` 直接关联。
+`live_iff_owned` 进一步证明，计数大于零当且仅当至少一个请求位置或任务记录
+包含该块，且所有这样的编号都有效。因此所有请求与任务记录清空后，即使前缀
+索引保留缓存，池中也不再有正引用计数。
 
 ### 三个模块共享的状态不变量
 
@@ -303,18 +324,22 @@ b ∈ Q  ⇔  refs(b) = 0 ∧ b ∈ dom(links)
 `KVCacheManager::new` 建立初始状态。每个修改状态的公开方法都以
 `consistent()` 为前置条件和后置条件。由此对任意有限次符合调用契约的操作归纳，
 每次返回后都能继续使用这个不变量。方法内部移交编号时允许短暂的中间状态，
-期间 Manager 独占两个模块。
+期间调用方无法访问 Manager 的内部状态。
 
 | 操作 | Verus 检查的关键性质 |
 | --- | --- |
 | `publish` | 只发布持有引用的块。正向表插入新配对时才更新反向表，引用数和队列不变 |
-| `touch` | 每次出现加一。零引用的命中块退出 Q，所有前缀关联保留 |
-| `free` | 每次出现减一。仅最后一次释放时，根据是否有键加入 Q 的末尾或压入 F |
+| `touch` | 追加到请求，每次出现加一。零引用的命中块退出 Q，所有前缀关联保留 |
+| `remove` | 只清除目标位置，原来有块时才减一 |
+| `free` | 删除指定请求，每个非空位置减一，其他请求和任务保持不变 |
+| `start_task` | 新任务每个编号加一。已有任务不能被覆盖 |
+| `finish_task` | 删除指定任务，每次出现减一。重复完成不再释放 |
 | `evict` | 删除目标块的全部别名，保留其他副本。只有原来在 Q 中的块回到 F |
-| `allocate` | 成功时移除 Q 的前缀，长度恰好等于缺口。返回 n 个不同的原零引用块，各有一份引用且没有旧键。其余块的引用和键不变 |
+| `allocate` | 成功时移除 Q 的前缀，长度恰好等于缺口。向请求追加并返回 n 个不同的原零引用块，各有一份引用且没有旧键。其余块的引用和键不变 |
 | 分配失败 | 当且仅当 n 大于可用容量时返回 `None`，整个 Manager 状态不变 |
 
-批量 `touch` 和 `free` 的循环不变量用已处理编号的多重集合描述计数差。
+批量增加和释放引用的循环不变量用已处理编号的多重集合描述计数差。
+仅在最后一份引用释放时，根据是否有键加入 Q 的末尾或压入 F。
 驱逐循环中，目标编号仍能命中的键恰好是还没处理的别名，其他编号的关联保持不变。
 单独使用 `BlockPool` 时，`uncached()` 进一步要求所有零引用块都在 F 中。
 
@@ -327,9 +352,11 @@ b ∈ Q  ⇔  refs(b) = 0 ∧ b ∈ dom(links)
   这些库操作的内部实现没有经过本项目证明。
 - `lookup_set` 验证查询得到的副本集合。公开 `lookup` 的迭代器适配和
   `Default` 到 `new` 的转发在验证范围之外。
-- 调用方负责保证持有对应引用、批次计数合法、使用当前命中结果和设备工作已完成。
-  证明覆盖元数据一致性，未验证调度器的引用归属、哈希与实际 KV 内容的对应关系
-  或设备执行时序。
+- 调用方须遵守追加位置、编号有效性及计数不溢出等前置条件。无效输入可能触发
+  panic，证明不覆盖 panic 后的状态。前缀命中结果须仍有效。
+- 等式覆盖 Manager 中登记的所有引用。调度器负责在设备使用期间保留请求引用或
+  登记独立任务，并在收到完成通知后释放。证明不覆盖漏登记、任务最终能否完成、
+  GPU 执行时序或哈希和实际 KV 内容的对应关系。
 
 [集成测试](../tests/lifecycle.rs) 用真实容器覆盖命中后重新占用、移除队列中间的块、
 多个副本及别名、容量不足、滑动窗口和传输期间的引用。

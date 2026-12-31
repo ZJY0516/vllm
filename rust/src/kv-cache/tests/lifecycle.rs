@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use vllm_kv_cache::{BlockId, BlockPool, BlockTable, CacheKey, KVCacheManager, PrefixCache};
+use vllm_kv_cache::{BlockId, BlockPool, CacheKey, KVCacheManager, PrefixCache};
 
 fn assert_allocates_only(pool: &mut BlockPool, expected: &[BlockId]) {
     let ids = pool.allocate(expected.len()).unwrap();
@@ -24,25 +24,27 @@ fn key(group_id: usize, digest: u8) -> CacheKey {
 
 #[test]
 fn sliding_window_preserves_logical_positions() {
-    let mut table = BlockTable::new();
-    assert!(table.is_empty());
-    let (a, b, c) = (BlockId(73), BlockId(0), BlockId(10));
-    table.append(2, &[a, b]);
-    assert_eq!(table.remove(2), Some(a));
-    assert_eq!(table.remove(2), None);
-    assert_eq!(table.remove(6), None);
-    table.append(4, &[c]);
-    assert_eq!(table.slots(), &[None, None, None, Some(b), Some(c)]);
-    assert_eq!(table.get(table.len()), None);
+    let mut manager = KVCacheManager::new(3);
+    let ids = manager.allocate(1, 2, 2).unwrap();
+    let (a, b) = (ids[0], ids[1]);
+    assert_eq!(manager.remove(1, 2), Some(a));
+    assert_eq!(manager.remove(1, 2), None);
+    assert_eq!(manager.remove(1, 6), None);
+    let c = manager.allocate(1, 4, 1).unwrap()[0];
+    assert_eq!(manager.blocks(1), [None, None, None, Some(b), Some(c)]);
+    manager.free(1);
+    manager.free(1);
+    assert!(manager.blocks(1).is_empty());
+    assert_eq!(manager.num_free(), 3);
 }
 
 #[test]
 #[should_panic]
 fn removed_positions_cannot_be_rebound() {
-    let mut table = BlockTable::new();
-    table.append(0, &[BlockId(7)]);
-    table.remove(0);
-    table.append(0, &[BlockId(8)]);
+    let mut manager = KVCacheManager::new(1);
+    manager.allocate(1, 0, 1).unwrap();
+    manager.remove(1, 0);
+    manager.allocate(1, 0, 1).unwrap();
 }
 
 #[test]
@@ -114,20 +116,20 @@ fn prefix_index_keeps_groups_replicas_and_aliases_distinct() {
 #[test]
 fn allocate_uses_free_blocks_before_evicting_exactly_the_shortfall() {
     let mut manager = KVCacheManager::new(4);
-    let ids = manager.allocate(4).unwrap();
+    let ids = manager.allocate(0, 0, 4).unwrap();
     let [a, b, c, d] = ids[..] else {
         unreachable!()
     };
     manager.publish(key(0, 1), a);
     manager.publish(key(0, 2), b);
     manager.publish(key(0, 3), c);
-    manager.free(&[d, a, b, c]);
+    manager.free(0);
     assert_eq!((manager.num_free(), manager.num_evictable()), (1, 3));
 
-    assert_eq!(manager.allocate(1).unwrap(), [d]);
+    assert_eq!(manager.allocate(1, 0, 1).unwrap(), [d]);
     assert_eq!(manager.lookup(&key(0, 1)).next(), Some(a));
-    manager.free(&[d]);
-    let allocated = manager.allocate(3).unwrap();
+    manager.free(1);
+    let allocated = manager.allocate(1, 0, 3).unwrap();
     assert_eq!(
         allocated.into_iter().collect::<HashSet<_>>(),
         HashSet::from([a, b, d])
@@ -141,36 +143,37 @@ fn allocate_uses_free_blocks_before_evicting_exactly_the_shortfall() {
 #[test]
 fn lookup_is_a_probe_but_a_new_last_release_refreshes_eviction_order() {
     let mut manager = KVCacheManager::new(2);
-    let ids = manager.allocate(2).unwrap();
+    let ids = manager.allocate(0, 0, 2).unwrap();
     let (a, b) = (ids[0], ids[1]);
     manager.publish(key(0, 1), a);
     manager.publish(key(0, 2), b);
-    manager.free(&ids);
-    manager.touch(&[a, a]);
+    manager.free(0);
+    manager.touch(2, 0, &[a, a]);
     assert_eq!(manager.num_evictable(), 1);
-    manager.free(&[a]);
+    manager.remove(2, 0);
     assert_eq!(manager.num_evictable(), 1);
-    manager.free(&[a]);
+    manager.free(2);
     assert_eq!(manager.lookup(&key(0, 2)).next(), Some(b));
-    assert_eq!(manager.allocate(1).unwrap(), [b]);
+    assert_eq!(manager.allocate(1, 0, 1).unwrap(), [b]);
     assert_eq!(manager.lookup(&key(0, 1)).next(), Some(a));
 }
 
 #[test]
 fn failed_allocation_keeps_cached_replicas_and_their_order() {
     let mut manager = KVCacheManager::new(3);
-    let ids = manager.allocate(3).unwrap();
+    let ids = manager.allocate(0, 0, 3).unwrap();
     let (a, b) = (ids[0], ids[1]);
     manager.publish(key(0, 1), a);
     manager.publish(key(0, 1), b);
     manager.publish(key(0, 2), a);
-    manager.free(&[a, b]);
-    assert_eq!(manager.allocate(0), Some(vec![]));
-    assert_eq!(manager.allocate(3), None);
+    manager.remove(0, 0);
+    manager.remove(0, 1);
+    assert_eq!(manager.allocate(1, 0, 0), Some(vec![]));
+    assert_eq!(manager.allocate(1, 0, 3), None);
     assert_eq!(manager.num_available(), 2);
     assert_eq!(manager.lookup(&key(0, 1)).count(), 2);
     assert_eq!(manager.lookup(&key(0, 2)).next(), Some(a));
-    assert_eq!(manager.allocate(1).unwrap(), [a]);
+    assert_eq!(manager.allocate(1, 0, 1).unwrap(), [a]);
     assert!(manager.lookup(&key(0, 2)).next().is_none());
     assert_eq!(manager.lookup(&key(0, 1)).next(), Some(b));
 }
@@ -178,48 +181,45 @@ fn failed_allocation_keeps_cached_replicas_and_their_order() {
 #[test]
 fn explicit_eviction_recycles_only_idle_blocks_once() {
     let mut manager = KVCacheManager::new(2);
-    let ids = manager.allocate(2).unwrap();
+    let ids = manager.allocate(0, 0, 2).unwrap();
     let (a, b) = (ids[0], ids[1]);
     manager.publish(key(0, 1), a);
     manager.publish(key(1, 1), b);
-    manager.free(&[a]);
+    manager.remove(0, 0);
     manager.evict(a);
     manager.evict(a);
     manager.evict(b);
     assert_eq!((manager.num_free(), manager.num_evictable()), (1, 0));
-    assert_eq!(manager.allocate(1).unwrap(), [a]);
-    assert!(manager.allocate(1).is_none());
-    manager.free(&[b]);
-    assert_eq!(manager.allocate(1).unwrap(), [b]);
+    assert_eq!(manager.allocate(1, 0, 1).unwrap(), [a]);
+    assert!(manager.allocate(1, 1, 1).is_none());
+    manager.free(0);
+    assert_eq!(manager.allocate(1, 1, 1).unwrap(), [b]);
 }
 
 #[test]
 fn in_flight_offload_protects_a_prefix_after_window_removal() {
     let mut manager = KVCacheManager::new(1);
-    let ids = manager.allocate(1).unwrap();
-    let id = ids[0];
+    let id = manager.allocate(0, 0, 1).unwrap()[0];
     manager.publish(key(0, 1), id);
-    manager.free(&ids);
+    manager.free(0);
     assert_eq!(manager.num_free(), 0);
     assert_eq!(manager.num_available(), 1);
 
     let hit = manager.lookup(&key(0, 1)).next().unwrap();
-    manager.touch(&[hit]);
-    let mut request = BlockTable::new();
-    request.append(0, &[hit]);
-    manager.touch(&[hit]);
-    manager.free(&[request.remove(0).unwrap()]);
+    manager.touch(2, 0, &[hit]);
+    assert!(manager.start_task(7, vec![hit]));
+    assert_eq!(manager.remove(2, 0), Some(hit));
     assert_eq!(manager.block(id).unwrap().ref_cnt(), 1);
-    assert_eq!(manager.allocate(1), None);
-    manager.free(&[id]);
-    assert_eq!(manager.allocate(1).unwrap(), [id]);
+    assert_eq!(manager.allocate(1, 0, 1), None);
+    assert!(manager.finish_task(7));
+    assert_eq!(manager.allocate(1, 0, 1).unwrap(), [id]);
     assert!(manager.lookup(&key(0, 1)).next().is_none());
 }
 
 #[test]
 fn removing_and_releasing_middle_candidates_preserves_other_replicas() {
     let mut manager = KVCacheManager::new(4);
-    let ids = manager.allocate(4).unwrap();
+    let ids = manager.allocate(0, 0, 4).unwrap();
     let [a, b, c, d] = ids[..] else {
         unreachable!()
     };
@@ -227,16 +227,65 @@ fn removing_and_releasing_middle_candidates_preserves_other_replicas() {
     for &id in &ids {
         manager.publish(k.clone(), id);
     }
-    manager.free(&ids);
-    manager.touch(&[b, b]);
+    manager.free(0);
+    manager.touch(2, 0, &[b, b]);
     manager.evict(c);
-    manager.free(&[b, b]);
+    manager.free(2);
     assert_eq!((manager.num_free(), manager.num_evictable()), (1, 3));
-    assert_eq!(manager.allocate(1).unwrap(), [c]);
-    for id in [a, d, b] {
-        assert_eq!(manager.allocate(1).unwrap(), [id]);
+    assert_eq!(manager.allocate(1, 0, 1).unwrap(), [c]);
+    for (index, id) in [a, d, b].into_iter().enumerate() {
+        assert_eq!(manager.allocate(1, index + 1, 1).unwrap(), [id]);
         assert!(!manager.lookup(&k).any(|hit| hit == id));
         assert_eq!(manager.lookup(&k).count(), manager.num_available());
     }
-    assert!(manager.allocate(1).is_none());
+    assert!(manager.allocate(3, 0, 1).is_none());
+}
+
+#[test]
+fn counts_request_slots_and_task_occurrences_independently() {
+    let mut manager = KVCacheManager::new(2);
+    let ids = manager.allocate(1, 0, 2).unwrap();
+    let (a, b) = (ids[0], ids[1]);
+    manager.publish(key(0, 1), a);
+    manager.touch(2, 1, &[a, a]);
+    assert!(manager.start_task(1, vec![a, b, a]));
+    assert!(manager.start_task(2, vec![b]));
+    assert!(!manager.start_task(1, vec![b]));
+    assert_eq!(manager.block(a).unwrap().ref_cnt(), 5);
+    assert_eq!(manager.block(b).unwrap().ref_cnt(), 3);
+    assert_eq!(manager.blocks(2), [None, Some(a), Some(a)]);
+
+    manager.free(1);
+    manager.remove(2, 1);
+    assert_eq!(manager.block(a).unwrap().ref_cnt(), 3);
+    assert_eq!(manager.block(b).unwrap().ref_cnt(), 2);
+    assert_eq!(manager.allocate(2, 3, 1), None);
+    assert_eq!(manager.blocks(2), [None, None, Some(a)]);
+    manager.free(2);
+    assert_eq!(manager.num_available(), 0);
+    assert!(manager.finish_task(1));
+    assert!(!manager.finish_task(1));
+    assert_eq!(manager.block(a).unwrap().ref_cnt(), 0);
+    assert_eq!(manager.block(b).unwrap().ref_cnt(), 1);
+    assert_eq!(manager.num_evictable(), 1);
+    assert!(manager.finish_task(2));
+    assert_eq!(manager.num_free(), 1);
+    assert_eq!(manager.num_available(), 2);
+}
+
+#[test]
+fn task_can_revive_an_idle_prefix_without_a_request() {
+    let mut manager = KVCacheManager::new(1);
+    let id = manager.allocate(1, 0, 1).unwrap()[0];
+    manager.publish(key(0, 1), id);
+    manager.free(1);
+    assert!(manager.start_task(7, vec![id]));
+    assert_eq!(manager.num_evictable(), 0);
+    manager.evict(id);
+    assert!(manager.allocate(1, 0, 1).is_none());
+    assert!(manager.finish_task(7));
+    assert_eq!(manager.allocate(1, 0, 1).unwrap(), [id]);
+    assert!(manager.start_task(7, vec![id]));
+    assert!(manager.finish_task(7));
+    assert_eq!(manager.block(id).unwrap().ref_cnt(), 1);
 }

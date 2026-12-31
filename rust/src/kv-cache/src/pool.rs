@@ -60,7 +60,7 @@ impl Block {
     }
 }
 
-pub(crate) proof fn count_step(ids: Seq<BlockId>, i: int)
+pub(crate) proof fn count_step<T>(ids: Seq<T>, i: int)
     requires 0 <= i < ids.len(),
     ensures
         ids.contains(ids[i]),
@@ -98,6 +98,11 @@ pub struct BlockPool {
 }
 
 impl BlockPool {
+    pub(crate) proof fn live_is_valid(&self, id: BlockId)
+        requires self.refs(id) > 0,
+        ensures self.valid(id),
+    {}
+
     pub(crate) proof fn unique_stack(&self)
         requires self.well_formed(),
         ensures self.stack().no_duplicates(),
