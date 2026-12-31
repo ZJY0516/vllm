@@ -58,6 +58,6 @@ mod pool;
 mod prefix;
 
 pub use manager::KVCacheManager;
-pub use ownership::{RequestId, TaskId};
+pub use ownership::OwnerId;
 pub use pool::{Block, BlockPool};
 pub use prefix::{CacheKey, PrefixCache};

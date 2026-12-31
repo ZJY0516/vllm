@@ -15,15 +15,15 @@ use vstd::multiset::Multiset;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::hash::hash_map_inv;
 
-pub type RequestId = usize;
-pub type TaskId = usize;
+/// A caller-defined (namespace, local ID) pair, unique among live owners.
+pub type OwnerId = (usize, usize);
 
-pub open spec fn row<T>(rows: Map<usize, Vec<T>>, key: usize) -> Seq<T> {
+pub open spec fn row<T>(rows: Map<OwnerId, Vec<T>>, key: OwnerId) -> Seq<T> {
     if rows.contains_key(key) { rows[key]@ } else { Seq::empty() }
 }
 
 // Count occurrences in the actual rows, including repeated IDs within one row.
-pub open spec fn occurrences<T>(rows: Map<usize, Vec<T>>) -> Multiset<T>
+pub open spec fn occurrences<T>(rows: Map<OwnerId, Vec<T>>) -> Multiset<T>
     decreases rows.len(),
 {
     if rows.len() == 0 {
@@ -35,7 +35,7 @@ pub open spec fn occurrences<T>(rows: Map<usize, Vec<T>>) -> Multiset<T>
 }
 
 // Any row can be separated out, independently of the order chosen above.
-pub(crate) proof fn split_row<T>(rows: Map<usize, Vec<T>>, key: usize)
+pub(crate) proof fn split_row<T>(rows: Map<OwnerId, Vec<T>>, key: OwnerId)
     ensures
         occurrences(rows) ==
             row(rows, key).to_multiset().add(occurrences(rows.remove(key))),
@@ -58,8 +58,8 @@ pub(crate) proof fn split_row<T>(rows: Map<usize, Vec<T>>, key: usize)
         row(rows, key).to_multiset().add(occurrences(rows.remove(key))));
 }
 
-pub(crate) proof fn has_owner<T>(rows: Map<usize, Vec<T>>, value: T)
-    ensures (occurrences(rows).count(value) > 0) == (exists|k: usize|
+pub(crate) proof fn has_owner<T>(rows: Map<OwnerId, Vec<T>>, value: T)
+    ensures (occurrences(rows).count(value) > 0) == (exists|k: OwnerId|
         rows.contains_key(k) && #[trigger] rows[k]@.contains(value)),
     decreases rows.len(),
 {
@@ -69,12 +69,12 @@ pub(crate) proof fn has_owner<T>(rows: Map<usize, Vec<T>>, value: T)
         if !rows[k]@.contains(value) {
             let rest = rows.remove(k);
             has_owner(rest, value);
-            let other = choose|j: usize| rest.contains_key(j)
+            let other = choose|j: OwnerId| rest.contains_key(j)
                 && #[trigger] rest[j]@.contains(value);
             assert(rows[other] == rest[other]);
         }
     } else {
-        assert forall|k: usize| #[trigger] rows.contains_key(k) implies
+        assert forall|k: OwnerId| #[trigger] rows.contains_key(k) implies
             !rows[k]@.contains(value) by {
             split_row(rows, k);
             assert(row(rows, k).to_multiset().count(value) == 0);
@@ -138,28 +138,28 @@ fn append_slots(slots: &mut Vec<Option<BlockId>>, index: usize, ids: &[BlockId])
 }
 
 pub(crate) fn append(
-    requests: &mut HashMap<RequestId, Vec<Option<BlockId>>>,
-    req: RequestId, index: usize, ids: &[BlockId],
+    owners: &mut HashMap<OwnerId, Vec<Option<BlockId>>>,
+    owner: OwnerId, index: usize, ids: &[BlockId],
 )
     requires
-        hash_map_inv(old(requests)),
-        row(old(requests)@, req).len() <= index,
+        hash_map_inv(old(owners)),
+        row(old(owners)@, owner).len() <= index,
         index + ids.len() <= usize::MAX,
     ensures
-        hash_map_inv(final(requests)),
-        final(requests)@.remove(req) == old(requests)@.remove(req),
-        appended(row(old(requests)@, req), row(final(requests)@, req), index, ids@),
-        forall|b: BlockId| #![auto] occurrences(final(requests)@).count(Some(b))
-            == occurrences(old(requests)@).count(Some(b)) + ids@.to_multiset().count(b),
+        hash_map_inv(final(owners)),
+        final(owners)@.remove(owner) == old(owners)@.remove(owner),
+        appended(row(old(owners)@, owner), row(final(owners)@, owner), index, ids@),
+        forall|b: BlockId| #![auto] occurrences(final(owners)@).count(Some(b))
+            == occurrences(old(owners)@).count(Some(b)) + ids@.to_multiset().count(b),
 {
     let empty = Vec::new();
-    let slots = requests.entry(req).or_insert(empty);
-    assert(slots@ == row(old(requests)@, req));
+    let slots = owners.entry(owner).or_insert(empty);
+    assert(slots@ == row(old(owners)@, owner));
     append_slots(slots, index, ids);
     proof {
-        assert(requests@.remove(req) =~= old(requests)@.remove(req));
-        split_row(old(requests)@, req);
-        split_row(requests@, req);
+        assert(owners@.remove(owner) =~= old(owners)@.remove(owner));
+        split_row(old(owners)@, owner);
+        split_row(owners@, owner);
     }
 }
 
@@ -175,25 +175,25 @@ pub open spec fn removed(
 }
 
 pub(crate) fn take_slot(
-    requests: &mut HashMap<RequestId, Vec<Option<BlockId>>>,
-    req: RequestId, index: usize,
+    owners: &mut HashMap<OwnerId, Vec<Option<BlockId>>>,
+    owner: OwnerId, index: usize,
 ) -> (result: Option<BlockId>)
-    requires hash_map_inv(old(requests)),
+    requires hash_map_inv(old(owners)),
     ensures
-        hash_map_inv(final(requests)),
-        final(requests)@.remove(req) == old(requests)@.remove(req),
-        removed(row(old(requests)@, req), row(final(requests)@, req), index, result),
-        forall|b: BlockId| #![auto] occurrences(old(requests)@).count(Some(b)) ==
-            occurrences(final(requests)@).count(Some(b))
+        hash_map_inv(final(owners)),
+        final(owners)@.remove(owner) == old(owners)@.remove(owner),
+        removed(row(old(owners)@, owner), row(final(owners)@, owner), index, result),
+        forall|b: BlockId| #![auto] occurrences(old(owners)@).count(Some(b)) ==
+            occurrences(final(owners)@).count(Some(b))
             + if result == Some(b) { 1nat } else { 0nat },
 {
-    let Entry::Occupied(entry) = requests.entry(req) else {
-        assert(requests@ =~= old(requests)@);
+    let Entry::Occupied(entry) = owners.entry(owner) else {
+        assert(owners@ =~= old(owners)@);
         return None;
     };
     let slots = entry.into_mut();
     if index >= slots.len() {
-        assert(requests@ =~= old(requests)@);
+        assert(owners@ =~= old(owners)@);
         return None;
     }
     let id = slots[index];
@@ -204,9 +204,9 @@ pub(crate) fn take_slot(
     }
     slots.set(index, None);
     proof {
-        assert(requests@.remove(req) =~= old(requests)@.remove(req));
-        split_row(old(requests)@, req);
-        split_row(requests@, req);
+        assert(owners@.remove(owner) =~= old(owners)@.remove(owner));
+        split_row(old(owners)@, owner);
+        split_row(owners@, owner);
     }
     id
 }
