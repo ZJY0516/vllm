@@ -6,6 +6,7 @@
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
+pub mod axioms;
 pub mod properties;
 
 verus! {
