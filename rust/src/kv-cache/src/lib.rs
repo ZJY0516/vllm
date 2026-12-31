@@ -74,7 +74,7 @@ pub use pool::{Block, BlockPool};
 pub use prefix::{CacheKey, PrefixCache};
 pub use request::{Grant, RequestKVState};
 #[cfg(verus_keep_ghost)]
-pub use request::{grant, hits, offsets};
+pub use request::{grant, offsets};
 pub use slots::Position;
 #[cfg(verus_keep_ghost)]
 pub use slots::{pos, positions};

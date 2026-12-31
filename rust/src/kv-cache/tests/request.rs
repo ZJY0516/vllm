@@ -37,7 +37,7 @@ fn prefix_restore_shares_but_lookup_and_rejected_prepare_do_not() {
 
     assert!(m.prepare(&mut b, vec![step(5, 5)]).is_none());
     assert_eq!(b.block((0, 0)), None);
-    assert!(m.lookup_prefix(&b, &key()).unwrap().contains(&x));
+    assert_eq!(m.lookup(&key()), Some(x));
     assert_eq!(m.block(x).unwrap().ref_cnt(), 1);
     m.reuse(&mut b, (0, 0), &key(), x);
     assert_eq!(m.block(x).unwrap().ref_cnt(), 2);
@@ -78,7 +78,7 @@ fn rejection_does_not_apply_tentative_releases_or_grow_another_group() {
     assert_eq!(q.block((0, 0)), Some(x));
     assert_eq!(q.block((1, 1)), None);
     assert_eq!(m.block(x).unwrap().ref_cnt(), 1);
-    assert!(m.lookup_prefix(&q, &key()).unwrap().contains(&x));
+    assert_eq!(m.lookup(&key()), Some(x));
     assert_eq!(q.cursor(), &[4, 4]);
 
     let grant = m.prepare(&mut q, vec![step(5, 5), step(4, 4)]).unwrap();
@@ -86,7 +86,7 @@ fn rejection_does_not_apply_tentative_releases_or_grow_another_group() {
     assert_eq!(grant.blocks, [x]);
     assert_eq!(q.block((0, 0)), None);
     m.commit(&mut q);
-    assert!(m.lookup_prefix(&q, &key()).is_none());
+    assert!(m.lookup(&key()).is_none());
     m.clear(&mut q);
 }
 
@@ -129,7 +129,7 @@ fn abort_keeps_reservations_and_retry_requires_exclusive_access() {
     m.commit(&mut q);
     m.publish_prefix(&q, (0, 0), key());
     m.evict_prefix(&q, grant.blocks[0]);
-    assert!(m.lookup_prefix(&q, &key()).is_none());
+    assert!(m.lookup(&key()).is_none());
     assert_eq!(q.block((0, 0)), Some(grant.blocks[0]));
     m.clear(&mut q);
 }
@@ -158,6 +158,34 @@ fn recurrent_keeps_only_checkpoints_final_state_and_lookahead() {
 }
 
 #[test]
+fn lookup_falls_back_to_the_remaining_replica_without_acquiring_it() {
+    let mut m = KVCacheManager::new(2);
+    let mut a = m.open(vec![full()], vec![0]);
+    let mut b = m.open(vec![full()], vec![0]);
+    let mut reader = m.open(vec![full()], vec![1]);
+    let x = m.prepare(&mut a, vec![step(4, 4)]).unwrap().blocks[0];
+    let y = m.prepare(&mut b, vec![step(4, 4)]).unwrap().blocks[0];
+    for request in [&mut a, &mut b] {
+        m.commit(request);
+        m.publish_prefix(request, (0, 0), key());
+        m.clear(request);
+    }
+
+    let first = m.lookup(&key()).unwrap();
+    assert!([x, y].contains(&first));
+    m.evict_prefix(&reader, first);
+    let remaining = m.lookup(&key()).unwrap();
+    assert_eq!(remaining, if first == x { y } else { x });
+    assert_eq!(m.block(remaining).unwrap().ref_cnt(), 0);
+    m.reuse(&mut reader, (0, 0), &key(), remaining);
+    assert_eq!(m.block(remaining).unwrap().ref_cnt(), 1);
+    m.evict_prefix(&reader, remaining);
+    assert!(m.lookup(&key()).is_none());
+    m.clear(&mut reader);
+    assert_eq!(m.num_free(), 2);
+}
+
+#[test]
 #[should_panic]
 fn stale_hit_cannot_be_reused_after_eviction() {
     let mut m = KVCacheManager::new(1);
@@ -166,8 +194,9 @@ fn stale_hit_cannot_be_reused_after_eviction() {
     let x = m.prepare(&mut a, vec![step(4, 4)]).unwrap().blocks[0];
     m.commit(&mut a);
     m.publish_prefix(&a, (0, 0), key());
+    let hit = m.lookup(&key()).unwrap();
     m.evict_prefix(&a, x);
-    m.reuse(&mut b, (0, 0), &key(), x);
+    m.reuse(&mut b, (0, 0), &key(), hit);
 }
 
 #[test]

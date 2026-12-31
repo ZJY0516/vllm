@@ -78,8 +78,10 @@ pub open spec fn reply_law(s: State, op: Call, reply: Reply) -> bool {
                 s.blocks.contains(b) && s.refs.count(b) == 0
         },
         (Call::Allocate(n), Reply::Allocation(None)) => n > s.available().len(),
-        (Call::Lookup(k), Reply::Hits(found)) =>
-            forall|b: Block| #[trigger] found.contains(b) == s.cache.contains((k, b)),
+        (Call::Lookup(k), Reply::Lookup(found)) => {
+            &&& found.is_some() ==> s.cache.contains((k, found.unwrap()))
+            &&& forall|b: Block| #[trigger] s.cache.contains((k, b)) ==> found.is_some()
+        },
         (Call::Touch(_), Reply::Done) | (Call::Free(_), Reply::Done)
         | (Call::Publish(_, _), Reply::Done) | (Call::Evict(_), Reply::Done) => true,
         _ => false,
@@ -154,9 +156,16 @@ pub proof fn step_iff_laws(s: State, h: Batch, op: Call, r: Reply, t: State)
                     assert(t.cache =~= s.cache.insert((k, b)));
                 }
             },
-            (Call::Lookup(k), Reply::Hits(found)) => {
+            (Call::Lookup(k), Reply::Lookup(found)) => {
+                if found.is_none() && converse {
+                    assert(s.hits(k) =~= Set::empty());
+                }
+                if s.hits(k).is_empty() {
+                    assert forall|b: Block| !#[trigger] s.cache.contains((k, b)) by {
+                        assert(!s.hits(k).contains(b));
+                    }
+                }
                 if converse {
-                    assert(found =~= s.hits(k));
                     assert(t.refs =~= s.refs);
                     assert(t.cache =~= s.cache);
                 }
@@ -193,7 +202,11 @@ pub proof fn total(s: State, h: Batch, op: Call)
             Call::Free(a) => (Reply::Done, State { refs: s.refs.sub(a), ..s }),
             Call::Publish(k, b) =>
                 (Reply::Done, State { cache: s.cache.insert((k, b)), ..s }),
-            Call::Lookup(k) => (Reply::Hits(s.hits(k)), s),
+            Call::Lookup(k) => {
+                let hits = s.hits(k);
+                let hit = if hits.is_empty() { None } else { Some(hits.choose()) };
+                (Reply::Lookup(hit), s)
+            },
             Call::Evict(b) => (Reply::Done, State {
                 cache: s.cache.filter(|p: (Key, Block)| p.1 != b),
                 ..s
@@ -296,15 +309,17 @@ pub proof fn allocation(
 
 pub proof fn publish_visible(
     s: State, h: Batch, k: Key, b: Block, t: State,
-    reader: Batch, found: Set<Block>, u: State,
+    reader: Batch, found: Option<Block>, u: State,
 )
     requires
         s.step(h, Call::Publish(k, b), Reply::Done, t),
-        t.step(reader, Call::Lookup(k), Reply::Hits(found), u),
-    ensures found == s.hits(k).insert(b), found.contains(b), u == t,
+        t.step(reader, Call::Lookup(k), Reply::Lookup(found), u),
+    ensures
+        t.hits(k) == s.hits(k).insert(b), u == t,
+        found.is_some(), found == Some(b) || s.hits(k).contains(found.unwrap()),
 {
-    step_iff_laws(t, reader, Call::Lookup(k), Reply::Hits(found), u);
-    assert(found =~= s.hits(k).insert(b));
+    step_iff_laws(t, reader, Call::Lookup(k), Reply::Lookup(found), u);
+    assert(t.hits(k) =~= s.hits(k).insert(b));
 }
 
 pub ghost struct Event {
@@ -398,17 +413,26 @@ pub proof fn cache_history(s: State, events: Seq<Event>, end: State, k: Key, b: 
 }
 
 pub proof fn lookup_after_history(
-    s: State, n: nat, events: Seq<Event>, t: State, h: Batch, k: Key, found: Set<Block>,
-    u: State, b: Block,
+    s: State, n: nat, events: Seq<Event>, t: State, h: Batch, k: Key,
+    found: Option<Block>, u: State,
 )
     requires
         s.initial(n),
         run(s, events, t),
-        t.step(h, Call::Lookup(k), Reply::Hits(found), u),
-    ensures found.contains(b) == (last_change(events, k, b) == Some(true)), u == t,
+        t.step(h, Call::Lookup(k), Reply::Lookup(found), u),
+    ensures
+        u == t,
+        found.is_some() ==> last_change(events, k, found.unwrap()) == Some(true),
+        found.is_some() == (exists|b: Block| last_change(events, k, b) == Some(true)),
 {
-    cache_history(s, events, t, k, b);
-    step_iff_laws(t, h, Call::Lookup(k), Reply::Hits(found), u);
+    step_iff_laws(t, h, Call::Lookup(k), Reply::Lookup(found), u);
+    if let Some(b) = found {
+        cache_history(s, events, t, k, b);
+    } else {
+        assert forall|b: Block| last_change(events, k, b) != Some(true) by {
+            cache_history(s, events, t, k, b);
+        }
+    }
 }
 
 pub proof fn capacity_partition(s: State)

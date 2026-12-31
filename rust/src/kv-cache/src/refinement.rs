@@ -48,6 +48,10 @@ pub proof fn distinct(a: Digest, b: Digest)
 
 pub open spec fn id(b: Block) -> BlockId { BlockId(b as u32) }
 
+pub open spec fn hit(r: Option<BlockId>) -> Option<Block> {
+    match r { Some(x) => Some(x.0 as nat), None => None }
+}
+
 pub open spec fn blocks(ids: Seq<BlockId>) -> Seq<Block> {
     ids.map_values(|x: BlockId| x.0 as nat)
 }
@@ -109,6 +113,19 @@ impl KVCacheManager {
             self.cache().hit_iff_linked(d, x);
             assert(keys.to_set().contains(d));
             assert(keys.to_set().map(|v: Digest| (key(v), x.0 as nat)).contains((k,b)));
+        }
+    }
+
+    pub proof fn replica(&self, d: Digest, b: Block)
+        requires self.consistent(),
+        ensures self.state().cache.contains((key(d), b)) ==
+            (b <= u32::MAX && self.cache().hits(d).contains(id(b))),
+    {
+        self.index(key(d), b);
+        if self.state().cache.contains((key(d), b)) {
+            let a = choose|a: Digest| key(a) == key(d)
+                && self.cache().hits(a).contains(id(b));
+            distinct(a, d);
         }
     }
 

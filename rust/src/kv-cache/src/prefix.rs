@@ -17,6 +17,7 @@ broadcast use vstd::seq_lib::lemma_seq_contains_after_push;
 use vstd::{
     laws_eq::{obeys_concrete_eq, obeys_deep_eq},
     std_specs::cmp::PartialEqSpec,
+    std_specs::iter::IteratorSpec,
     std_specs::hash::{hash_map_inv, hash_set_inv},
 };
 
@@ -353,7 +354,29 @@ impl PrefixCache {
         self.by_block.contains_key(&id)
     }
 
-    pub(crate) fn lookup_set(&self, key: &CacheKey) -> (set: Option<&HashSet<BlockId>>)
+    /// Pick one current replica. The choice is unspecified when several match.
+    pub fn lookup(&self, key: &CacheKey) -> (hit: Option<BlockId>)
+        requires self.well_formed(),
+        ensures
+            hit.is_none() == self.hits(key.deep_view()).is_empty(),
+            hit.is_some() ==> self.hits(key.deep_view()).contains(hit.unwrap()),
+    {
+        let set = self.lookup_set(key)?;
+        let mut iter = set.iter();
+        proof {
+            let ids = iter.remaining().unref();
+            ids.to_set_ensures();
+            assert(set.deep_view() =~= set@);
+            if ids.len() > 0 {
+                assert(ids.contains(ids[0]));
+            } else {
+                assert(ids.to_set() =~= Set::empty());
+            }
+        }
+        Some(*iter.next()?)
+    }
+
+    fn lookup_set(&self, key: &CacheKey) -> (set: Option<&HashSet<BlockId>>)
         requires self.well_formed(),
         ensures
             set.is_some() ==> set.unwrap().deep_view() == self.hits(key.deep_view())
@@ -395,13 +418,6 @@ pub(crate) proof fn remove_candidate(q: Seq<BlockId>, id: BlockId)
 }
 
 } // verus!
-
-impl PrefixCache {
-    /// Enumerate distinct replicas in unspecified order.
-    pub fn lookup(&self, key: &CacheKey) -> impl Iterator<Item = BlockId> + '_ {
-        self.lookup_set(key).into_iter().flatten().copied()
-    }
-}
 
 impl Default for PrefixCache {
     fn default() -> Self {

@@ -18,7 +18,7 @@ pub ghost struct Request {
     pub returned: Batch,
     pub publish: Set<(Key, Block)>,
     pub retire: Set<Block>,
-    pub read: Option<(Key, Set<Block>)>,
+    pub read: Option<(Key, Option<Block>)>,
 }
 
 // The interface sees neither the pool nor the successor state.
@@ -43,8 +43,8 @@ pub open spec fn decode(op: Call, r: Reply) -> Option<Request> {
         (Call::Publish(k, b), Reply::Done) =>
             Some(Request { publish: set![(k, b)], ..empty }),
         (Call::Evict(b), Reply::Done) => Some(Request { retire: set![b], ..empty }),
-        (Call::Lookup(k), Reply::Hits(bs)) =>
-            Some(Request { read: Some((k, bs)), ..empty }),
+        (Call::Lookup(k), Reply::Lookup(hit)) =>
+            Some(Request { read: Some((k, hit)), ..empty }),
         _ => None,
     }
 }
@@ -60,14 +60,12 @@ pub ghost enum Principle {
     Snapshot,
 }
 
-pub open spec fn sound(s: State, k: Key, bs: Set<Block>) -> bool {
-    forall|b: Block| #[trigger] bs.contains(b) ==> s.cache.contains((k, b))
-}
-
-// A complete observation is the greatest sound answer under inclusion.
-pub open spec fn snapshot(s: State, k: Key, bs: Set<Block>) -> bool {
-    &&& sound(s, k, bs)
-    &&& forall|other: Set<Block>| #[trigger] sound(s, k, other) ==> other.subset_of(bs)
+// A read must supply a witness whenever a matching pair exists.
+pub open spec fn snapshot(s: State, k: Key, hit: Option<Block>) -> bool {
+    match hit {
+        Some(b) => s.cache.contains((k, b)),
+        None => !(exists|b: Block| s.cache.contains((k, b))),
+    }
 }
 
 pub open spec fn exclusive(s: State, d: Batch) -> bool {
@@ -115,7 +113,7 @@ impl Request {
                 #[trigger] t.cache.contains(p) != s.cache.contains(p)
                     ==> self.resets(p.1) || self.publish.contains(p),
             Principle::Snapshot => match self.read {
-                Some((k, bs)) => snapshot(s, k, bs),
+                Some((k, hit)) => snapshot(s, k, hit),
                 None => true,
             },
         }
@@ -130,21 +128,6 @@ pub open spec fn accepts(s: State, h: Batch, op: Call, r: Reply, t: State) -> bo
     match decode(op, r) {
         Some(x) => x.conforms(s, h, t),
         None => false,
-    }
-}
-
-pub proof fn snapshot_iff(s: State, k: Key, bs: Set<Block>)
-    ensures snapshot(s, k, bs) == (forall|b: Block| #[trigger] bs.contains(b)
-        == s.cache.contains((k, b))),
-{
-    if snapshot(s, k, bs) {
-        assert forall|b: Block| #[trigger] bs.contains(b)
-            == s.cache.contains((k, b)) by {
-            if s.cache.contains((k, b)) {
-                assert(sound(s, k, set![b]));
-                assert(set![b].subset_of(bs));
-            }
-        }
     }
 }
 
@@ -229,7 +212,6 @@ proof fn interface_iff(s: State, h: Batch, op: Call, r: Reply, t: State, x: Requ
         (Call::Allocate(n), Reply::Allocation(Some(ids))) =>
             fresh_iff(s, n, ids, h, t, x),
         (Call::Allocate(n), Reply::Allocation(None)) => feasible_iff_capacity(s, n),
-        (Call::Lookup(k), Reply::Hits(bs)) => snapshot_iff(s, k, bs),
         (Call::Publish(k, b), _) => assert(x.publish.contains((k, b))),
         (Call::Evict(b), _) => assert(x.retire.contains(b)),
         _ => {},
@@ -280,7 +262,7 @@ pub proof fn step_iff_axioms(s: State, h: Batch, op: Call, r: Reply, t: State)
 pub open spec fn empty_pool(s: State, n: nat) -> bool {
     &&& s.blocks.len() == n
     &&& s.refs.len() == 0
-    &&& forall|k: Key| snapshot(s, k, Set::empty())
+    &&& forall|k: Key| snapshot(s, k, None)
 }
 
 pub proof fn initial_iff(s: State, n: nat)
@@ -289,9 +271,11 @@ pub proof fn initial_iff(s: State, n: nat)
     if empty_pool(s, n) {
         assert(s.refs =~= Batch::empty());
         assert forall|p: (Key, Block)| !#[trigger] s.cache.contains(p) by {
-            snapshot_iff(s, p.0, Set::empty());
-            assert(snapshot(s, p.0, Set::empty()));
-            assert(!Set::<Block>::empty().contains(p.1));
+            assert(snapshot(s, p.0, None));
+            if s.cache.contains(p) {
+                assert(s.cache.contains((p.0, p.1)));
+                assert(exists|b: Block| s.cache.contains((p.0, b)));
+            }
         }
         assert(s.cache =~= Set::empty());
     }
@@ -358,7 +342,7 @@ pub proof fn independent(omitted: Principle)
         Principle::Visibility => (live, one, Call::Publish(k, b), Reply::Done, live),
         Principle::Inertia => (cached, one, Call::Free(one), Reply::Done, idle),
         Principle::Snapshot => (cached, one, Call::Lookup(k),
-            Reply::Hits(Set::empty()), cached),
+            Reply::Lookup(None), cached),
     };
     assert(s.valid() && t.valid());
     assert(s.blocks.len() == 1);
@@ -367,7 +351,6 @@ pub proof fn independent(omitted: Principle)
     let x = decode(op, r).unwrap();
     assert(idle.available() =~= idle.blocks);
     feasible_iff_capacity(idle, 1);
-    snapshot_iff(cached, k, Set::empty());
     assert(x.publish.contains((k, b)) == (omitted == Principle::Visibility));
     assert(!x.resets(b) ==
         (omitted != Principle::Pool && omitted != Principle::Exclusivity));

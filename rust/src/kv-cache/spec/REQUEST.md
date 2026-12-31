@@ -41,7 +41,7 @@ H(Q)[b] = |{ p ∈ dom(Q.slots)  |  Q.slots[p] = b }|
 | `Take(p)` | 取走已绑定位置，保留下标 | `Free({旧块})` |
 | `Clear` | 清空该请求，所有组长度归零，组数不变 | `Free(H(Q))` |
 | `Publish(p)` | 从当前已绑定位置读取编号，按该位置的键发布 | `Publish(K(p),Q.slots[p])` |
-| `Lookup(k)` | 只读，结果不持有引用 | `Lookup(k)` |
+| `Lookup(k)` | 只读，返回一个匹配编号或 `None`，不持有引用 | `Lookup(k)` |
 | `Evict(b)` | 不改逻辑位置，块必须在池内 | `Evict(b)` |
 
 非法调用没有转移。合法的批量分配即使容量不足也有结果，此时返回

@@ -136,7 +136,7 @@ pub struct CacheKey {
 
 impl PrefixCache {
     pub fn new() -> Self;
-    pub fn lookup(&self, key: &CacheKey) -> impl Iterator<Item = BlockId> + '_;
+    pub fn lookup(&self, key: &CacheKey) -> Option<BlockId>;
     pub fn publish(&mut self, key: CacheKey, id: BlockId);
     pub fn evict(&mut self, id: BlockId);
 }
@@ -144,7 +144,8 @@ impl PrefixCache {
 
 `CacheKey` 包含前缀哈希和缓存组标识。索引初始为空，所有操作都不改变引用计数。
 
-- `lookup` 枚举该键的所有副本，每个编号最多返回一次。未命中时迭代器为空。
+- `lookup` 返回一个匹配的物理编号。存在多个副本时不保证选择顺序。
+  驱逐一个副本后，只要仍有副本就会命中。全部失效后才返回 `None`。
 - `publish` 添加一对键和编号。重复发布同一配对幂等，已有副本不受影响。
 - `evict` 移除指定编号关联的所有键，保留同一键的其他副本。编号未发布时无效果。
 
@@ -188,22 +189,21 @@ impl KVCacheManager {
     pub fn commit(&self, q: &mut RequestKVState);
     pub fn abort(&self, q: &mut RequestKVState);
     pub fn clear(&mut self, q: &mut RequestKVState);
-    pub fn lookup_prefix<'a>(&'a self, q: &RequestKVState, k: &CacheKey)
-        -> Option<&'a HashSet<BlockId>>;
     pub fn reuse(&mut self, q: &mut RequestKVState, p: Position, k: &CacheKey, x: BlockId);
     pub fn publish_prefix(&mut self, q: &RequestKVState, p: Position, k: CacheKey);
     pub fn evict_prefix(&mut self, q: &RequestKVState, x: BlockId);
 }
 ```
 
-- `prefix[g]` 以完整块计数。恢复位置初始为空。查询借用当前副本集合，
-  未命中返回 `None`。复用会再次检查键与编号的关联，取得独立引用。
+- `prefix[g]` 以完整块计数。恢复位置初始为空。用 `manager.lookup(&key)` 查询，
+  命中后调用 `manager.reuse(&mut q, p, &key, id)` 复查键与编号的关联并取得引用。
+  查询只读物理索引，无需传入请求。
 - 每个 `Step` 从该组当前进度开始，`end` 和 `limit` 都是绝对 token
   位置的开区间上界。循环状态组的检查点用 token 下标表示。
 - `Some(grant)` 中两个向量按下标配对，只列新增绑定。两者为空也需提交或取消。
   `None` 表示本次调度无法满足，调用方可调整工作后重试。
 - 调用方在设备完成写入后提交，取消前须确保不会再写且旧历史仍有效。
-  只有空闲请求能操作前缀或清空。结束请求前调用 `clear` 归还所有绑定。
+  复用、发布、驱逐和清空要求请求空闲。结束请求前调用 `clear` 归还所有绑定。
   直接丢弃请求不会归还引用。
 - 下列物理接口仍用于独立资源操作。在组合协议内，请求持有的绑定由请求接口
   统一管理。异步任务按约定另行取得和归还引用。调用方不得绕过协议改变待写块的
@@ -223,7 +223,7 @@ impl KVCacheManager {
     pub fn touch(&mut self, ids: &[BlockId]);
     pub fn free(&mut self, ids: &[BlockId]);
 
-    pub fn lookup(&self, key: &CacheKey) -> impl Iterator<Item = BlockId> + '_;
+    pub fn lookup(&self, key: &CacheKey) -> Option<BlockId>;
     pub fn publish(&mut self, key: CacheKey, id: BlockId);
     pub fn evict(&mut self, id: BlockId);
 }
@@ -269,13 +269,12 @@ num_available = num_free + num_evictable
 ### Prefill 命中前缀，decode 扩展尾部
 
 先选中命中块并检查容量，再调用 `touch`，最后分配新块。新增块和命中列表中
-去重后的可驱逐块都会占用可用容量。多个副本可选时，优先复用已有引用的块。
+去重后的可驱逐块都会占用可用容量。
 下例为新请求绑定一个前缀块，再分配两个新块。
 
 ```rust
 fn prefill(manager: &mut KVCacheManager, key: &CacheKey) -> Option<Vec<BlockId>> {
-    let hit = manager.lookup(key)
-        .min_by_key(|&id| manager.block(id).unwrap().ref_cnt() == 0)?;
+    let hit = manager.lookup(key)?;
     let needed = 2 + usize::from(manager.block(hit)?.ref_cnt() == 0);
     if manager.num_available() < needed {
         return None;
@@ -319,10 +318,10 @@ fn offload(key: CacheKey) {
     manager.free(&transfer);
     assert_eq!(manager.block(id).unwrap().ref_cnt(), 0);
     assert_eq!(manager.num_evictable(), 1);
-    assert_eq!(manager.lookup(&key).next(), Some(id));
+    assert_eq!(manager.lookup(&key), Some(id));
     let next = manager.allocate(1).unwrap();
     assert_eq!(next, [id]);
-    assert!(manager.lookup(&key).next().is_none());
+    assert!(manager.lookup(&key).is_none());
     manager.free(&next);
 }
 ```
@@ -432,8 +431,8 @@ b ∈ Q  ⇔  refs(b) = 0 ∧ b ∈ dom(links)
 - [Candidates](../src/candidates.rs) 是 `hashlink::LinkedHashSet` 的薄封装。
   Verus 依赖其构造、长度、读取队首、插入和删除五个操作的顺序语义。
   这些库操作的内部实现没有经过本项目证明。
-- `lookup_set` 验证查询得到的副本集合。公开 `lookup` 的迭代器适配和
-  `Default` 到 `new` 的转发在验证范围之外。
+- `lookup` 验证了从内部副本集合选择一个编号的过程。其返回值满足资源 ADT，
+  对任意允许查询的请求也满足 `Session::step`。`Default` 到 `new` 的转发在验证范围之外。
 - 凭证证明依赖 Verus 状态机宏生成的令牌接口和 vstd 的 `MultisetToken` 规格。
   独立使用的 `BlockPool` 只验证数值契约。Manager 的池为私有字段。
 - `Tracked` 禁止重复使用已移动的凭证，但允许丢弃凭证。丢弃不会执行 `free`，

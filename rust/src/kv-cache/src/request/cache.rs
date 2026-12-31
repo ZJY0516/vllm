@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::HashSet;
-
 use super::*;
 use crate::CacheKey;
 #[cfg(verus_keep_ghost)]
 use crate::{
-    adt::{Batch, Block, composition::Op},
-    refinement::{blocks, id, key},
+    adt::{Batch, Block, Call, composition::Op},
+    refinement::{blocks, hit, key},
 };
 
 verus! {
@@ -43,43 +41,31 @@ impl RequestKVState {
     }
 }
 
-pub open spec fn hits(found: Option<&HashSet<BlockId>>) -> Set<Block> {
-    match found {
-        Some(xs) => xs.deep_view().map_by(|x: BlockId| x.0 as nat, |b: Block| id(b)),
-        None => Set::empty(),
-    }
-}
-
 impl KVCacheManager {
-    /// Borrow all replicas without acquiring references.
-    pub fn lookup_prefix<'a>(&'a self, q: &RequestKVState, k: &CacheKey)
-        -> (r: Option<&'a HashSet<BlockId>>)
-        requires q.accepts(self, Op::Lookup(key(k.deep_view()))),
+    /// Probe without acquiring a reference. Reuse rechecks the selected block.
+    pub fn lookup(&self, k: &CacheKey) -> (r: Option<BlockId>)
+        requires self.consistent(),
         ensures
-            q.effect(self, Op::Lookup(key(k.deep_view())),
-                Reply::Hits(hits(r)), self, q),
-            r.is_some() ==> vstd::std_specs::hash::hash_set_inv(r.unwrap()),
+            self.state().step(Batch::empty(), Call::Lookup(key(k.deep_view())),
+                Reply::Lookup(hit(r)), self.state()),
+            forall|q: RequestKVState|
+                #[trigger] q.accepts(self, Op::Lookup(key(k.deep_view()))) ==>
+                q.effect(self, Op::Lookup(key(k.deep_view())),
+                    Reply::Lookup(hit(r)), self, &q),
     {
-        assert!(!q.is_pending());
-        let found = self.prefix().lookup_set(k);
+        let found = self.prefix().lookup(k);
         proof {
             self.facts();
             let d = k.deep_view();
             let s = self.state();
-            assert forall|b: Block| #[trigger] hits(found).contains(b)
-                == s.hits(key(d)).contains(b) by {
-                self.index(key(d), b);
-                if s.cache.contains((key(d), b)) {
-                    let a = choose|a: (usize, Seq<u8>)| key(a) == key(d)
-                        && self.cache().hits(a).contains(id(b));
-                    crate::refinement::distinct(a, d);
+            if let Some(x) = found {
+                self.replica(d, x.0 as nat);
+            } else {
+                assert forall|b: Block| !#[trigger] s.hits(key(d)).contains(b) by {
+                    self.replica(d, b);
                 }
-                if hits(found).contains(b) {
-                    assert(self.cache().hits(d).contains(id(b)));
-                    assert(s.cache.contains((key(d), b)));
-                }
+                assert(s.hits(key(d)) =~= Set::empty());
             }
-            assert(hits(found) =~= s.hits(key(d)));
         }
         found
     }
@@ -140,13 +126,7 @@ impl KVCacheManager {
     pub fn reuse(&mut self, q: &mut RequestKVState, p: Position, k: &CacheKey, x: BlockId) {
         q.check_history(p);
         assert!(q.block(p).is_none());
-        proof! {
-            let d = k.deep_view();
-            self.index(key(d), x.0 as nat);
-            let a = choose|a: (usize, Seq<u8>)| key(a) == key(d)
-                && self.cache().hits(a).contains(x);
-            crate::refinement::distinct(a, d);
-        }
+        proof! { self.replica(k.deep_view(), x.0 as nat); }
         assert!(self.prefix().contains(k, x));
         let ids = [x];
         proof_decl! { let tracked grant; }

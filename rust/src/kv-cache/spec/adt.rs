@@ -45,7 +45,7 @@ pub ghost enum Call {
 
 pub ghost enum Reply {
     Allocation(Option<Seq<Block>>),
-    Hits(Set<Block>),
+    Lookup(Option<Block>),
     Done,
 }
 
@@ -127,8 +127,13 @@ impl State {
                 post == State { refs: self.refs.sub(ids), ..self },
             (Call::Publish(k, b), Reply::Done) =>
                 post == State { cache: self.cache.insert((k, b)), ..self },
-            (Call::Lookup(k), Reply::Hits(found)) =>
-                found == self.hits(k) && post == self,
+            (Call::Lookup(k), Reply::Lookup(found)) => {
+                &&& post == self
+                &&& match found {
+                    Some(b) => self.hits(k).contains(b),
+                    None => self.hits(k).is_empty(),
+                }
+            },
             (Call::Evict(b), Reply::Done) => post == State {
                 cache: self.cache.filter(|p: (Key, Block)| p.1 != b),
                 ..self

@@ -428,12 +428,6 @@ impl KVCacheManager {
 
 } // verus!
 
-impl KVCacheManager {
-    pub fn lookup(&self, key: &CacheKey) -> impl Iterator<Item = BlockId> + '_ {
-        self.cache.lookup(key)
-    }
-}
-
 #[verus_verify]
 impl KVCacheManager {
     /// Allocate fresh blocks, reclaiming only the shortfall.

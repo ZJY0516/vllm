@@ -12,8 +12,6 @@ mod preview;
 pub use apply::Grant;
 #[cfg(verus_keep_ghost)]
 pub use apply::grant;
-#[cfg(verus_keep_ghost)]
-pub use cache::hits;
 use vstd::prelude::*;
 
 use crate::slots::Slots;

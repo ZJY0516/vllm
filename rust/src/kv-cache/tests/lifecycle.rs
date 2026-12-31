@@ -76,16 +76,12 @@ fn prefix_index_keeps_groups_replicas_and_aliases_distinct() {
     cache.publish(k.clone(), b);
     cache.publish(alias.clone(), a);
     cache.publish(other_group.clone(), c);
-    assert_eq!(cache.lookup(&k).count(), 2);
-    assert_eq!(
-        cache.lookup(&k).collect::<HashSet<_>>(),
-        HashSet::from([a, b])
-    );
+    assert!([a, b].contains(&cache.lookup(&k).unwrap()));
     cache.evict(a);
     cache.evict(a);
-    assert_eq!(cache.lookup(&k).collect::<Vec<_>>(), [b]);
-    assert!(cache.lookup(&alias).next().is_none());
-    assert_eq!(cache.lookup(&other_group).collect::<Vec<_>>(), [c]);
+    assert_eq!(cache.lookup(&k), Some(b));
+    assert!(cache.lookup(&alias).is_none());
+    assert_eq!(cache.lookup(&other_group), Some(c));
 }
 
 #[test]
@@ -102,16 +98,16 @@ fn allocate_uses_free_blocks_before_evicting_exactly_the_shortfall() {
     assert_eq!((manager.num_free(), manager.num_evictable()), (1, 3));
 
     assert_eq!(manager.allocate(1).unwrap(), [d]);
-    assert_eq!(manager.lookup(&key(0, 1)).next(), Some(a));
+    assert_eq!(manager.lookup(&key(0, 1)), Some(a));
     manager.free(&[d]);
     let allocated = manager.allocate(3).unwrap();
     assert_eq!(
         allocated.into_iter().collect::<HashSet<_>>(),
         HashSet::from([a, b, d])
     );
-    assert!(manager.lookup(&key(0, 1)).next().is_none());
-    assert!(manager.lookup(&key(0, 2)).next().is_none());
-    assert_eq!(manager.lookup(&key(0, 3)).next(), Some(c));
+    assert!(manager.lookup(&key(0, 1)).is_none());
+    assert!(manager.lookup(&key(0, 2)).is_none());
+    assert_eq!(manager.lookup(&key(0, 3)), Some(c));
     assert_eq!((manager.num_free(), manager.num_evictable()), (0, 1));
 }
 
@@ -128,9 +124,9 @@ fn lookup_is_a_probe_but_a_new_last_release_refreshes_eviction_order() {
     manager.free(&[a]);
     assert_eq!(manager.num_evictable(), 1);
     manager.free(&[a]);
-    assert_eq!(manager.lookup(&key(0, 2)).next(), Some(b));
+    assert_eq!(manager.lookup(&key(0, 2)), Some(b));
     assert_eq!(manager.allocate(1).unwrap(), [b]);
-    assert_eq!(manager.lookup(&key(0, 1)).next(), Some(a));
+    assert_eq!(manager.lookup(&key(0, 1)), Some(a));
 }
 
 #[test]
@@ -145,11 +141,11 @@ fn failed_allocation_keeps_cached_replicas_and_their_order() {
     assert_eq!(manager.allocate(0), Some(vec![]));
     assert_eq!(manager.allocate(3), None);
     assert_eq!(manager.num_available(), 2);
-    assert_eq!(manager.lookup(&key(0, 1)).count(), 2);
-    assert_eq!(manager.lookup(&key(0, 2)).next(), Some(a));
+    assert!([a, b].contains(&manager.lookup(&key(0, 1)).unwrap()));
+    assert_eq!(manager.lookup(&key(0, 2)), Some(a));
     assert_eq!(manager.allocate(1).unwrap(), [a]);
-    assert!(manager.lookup(&key(0, 2)).next().is_none());
-    assert_eq!(manager.lookup(&key(0, 1)).next(), Some(b));
+    assert!(manager.lookup(&key(0, 2)).is_none());
+    assert_eq!(manager.lookup(&key(0, 1)), Some(b));
 }
 
 #[test]
@@ -180,7 +176,7 @@ fn in_flight_offload_protects_a_prefix_after_window_removal() {
     assert_eq!(manager.num_free(), 0);
     assert_eq!(manager.num_available(), 1);
 
-    let hit = manager.lookup(&key(0, 1)).next().unwrap();
+    let hit = manager.lookup(&key(0, 1)).unwrap();
     let request = [hit];
     let transfer = [hit];
     manager.touch(&request);
@@ -190,7 +186,7 @@ fn in_flight_offload_protects_a_prefix_after_window_removal() {
     assert_eq!(manager.allocate(1), None);
     manager.free(&transfer);
     assert_eq!(manager.allocate(1).unwrap(), [id]);
-    assert!(manager.lookup(&key(0, 1)).next().is_none());
+    assert!(manager.lookup(&key(0, 1)).is_none());
 }
 
 #[test]
@@ -210,10 +206,15 @@ fn removing_and_releasing_middle_candidates_preserves_other_replicas() {
     manager.free(&[b, b]);
     assert_eq!((manager.num_free(), manager.num_evictable()), (1, 3));
     assert_eq!(manager.allocate(1).unwrap(), [c]);
-    for id in [a, d, b] {
+    let order = [a, d, b];
+    for (i, &id) in order.iter().enumerate() {
         assert_eq!(manager.allocate(1).unwrap(), [id]);
-        assert!(!manager.lookup(&k).any(|hit| hit == id));
-        assert_eq!(manager.lookup(&k).count(), manager.num_available());
+        let remaining = &order[i + 1..];
+        let hit = manager.lookup(&k);
+        assert_eq!(hit.is_none(), remaining.is_empty());
+        if let Some(x) = hit {
+            assert!(remaining.contains(&x));
+        }
     }
     assert!(manager.allocate(1).is_none());
 }
