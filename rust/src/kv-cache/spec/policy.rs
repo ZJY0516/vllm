@@ -152,7 +152,7 @@ pub open spec fn span(lo: nat, hi: nat, width: nat) -> Set<nat> {
     if lo < hi { Set::range(lo / width, extent(hi, width)) } else { Set::empty() }
 }
 
-proof fn boundary(i: nat, x: nat, w: nat)
+pub(super) proof fn boundary(i: nat, x: nat, w: nat)
     requires w > 0,
     ensures (i * w <= x) == (i <= x / w), i * w / w == i,
 {
@@ -197,7 +197,7 @@ proof fn in_span(lo: nat, hi: nat, w: nat, x: nat)
 
 impl CachePolicy {
     // If any query needs a prior token, the first query already needs it.
-    proof fn input_range(self, s: Step, q: nat, x: nat)
+    pub(super) proof fn input_range(self, s: Step, q: nat, x: nat)
         requires self.valid(s),
         ensures
             self.access(s, Role::Input, q, x) ==> self.first(s) <= x < s.start,
