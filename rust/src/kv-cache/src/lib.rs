@@ -51,15 +51,30 @@ proof fn split_unique<T>(a: Seq<T>, b: Seq<T>)
 
 } // verus!
 
+#[cfg(verus_keep_ghost)]
+#[path = "../spec/adt.rs"]
+pub mod adt;
 mod candidates;
 mod manager;
 #[cfg(verus_keep_ghost)]
 mod permits;
+mod policy;
 mod pool;
 mod prefix;
+#[cfg(verus_keep_ghost)]
+pub mod refinement;
+mod request;
+mod slots;
 
 pub use manager::KVCacheManager;
 #[cfg(verus_keep_ghost)]
 pub use permits::Permits;
+pub use policy::{CachePolicy, Pattern, Step};
 pub use pool::{Block, BlockPool};
 pub use prefix::{CacheKey, PrefixCache};
+pub use request::{Grant, RequestKVState};
+#[cfg(verus_keep_ghost)]
+pub use request::{grant, hits, offsets};
+pub use slots::Position;
+#[cfg(verus_keep_ghost)]
+pub use slots::{pos, positions};

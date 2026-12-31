@@ -12,7 +12,7 @@ use super::planning::{self, Work};
 use super::policy::{CachePolicy, Role};
 use super::provision::Backing;
 use super::request::{Pos, RequestKVState};
-use super::{properties, Batch, Block, Key, Reply, State};
+use super::{Batch, Block, Key, Reply, State, properties};
 
 verus! {
 

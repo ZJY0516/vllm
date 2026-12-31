@@ -11,8 +11,8 @@ use super::planning::{self, Work};
 use super::policy::Role;
 use super::request::{Pos, RequestKVState};
 use super::session::{Command, Config, Outcome, Session};
-use super::sharing::{self, sum, World};
-use super::{properties, Batch, Block, Call, Key, Reply, State};
+use super::sharing::{self, World, sum};
+use super::{Batch, Block, Call, Key, Reply, State, properties};
 
 verus! {
 
@@ -80,7 +80,7 @@ impl KVCacheManager {
             e.cmd, e.result, t.pool, t.sessions[i])
     }
 
-    proof fn local(self, ctx: Context, outside: Batch, i: int)
+    pub proof fn local(self, ctx: Context, outside: Batch, i: int)
         requires self.valid(ctx, outside), 0 <= i < ctx.len(),
         ensures self.sessions[i].backing(self.pool).valid(self.others(i, outside)),
     {

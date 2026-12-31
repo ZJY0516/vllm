@@ -4,11 +4,13 @@
 物理池的抽象行为与完备性证明见[资源 ADT](ADT.md)。
 
 `vllm-kv-cache` 管理单线程调度下的完整块元数据。每个 `KVCacheManager`
-管理一个物理池和一份前缀索引。逻辑位置和异步任务的生命周期由上层管理。
+管理一个物理池和一份前缀索引。调度器持有请求状态和异步任务的引用。
 
 | 模块 | 管理的关系 |
 | --- | --- |
-| `KVCacheManager` | 协调引用计数、缓存命中和驱逐 |
+| `KVCacheManager` | 协调调度准入、引用计数、前缀复用和驱逐 |
+| `RequestKVState` | 每组逻辑位置、进度、就绪标记和待提交工作 |
+| `CachePolicy` | 每组读写需求及过期边界 |
 | `BlockPool` | 物理编号 → `Block` 及其引用计数 |
 | `PrefixCache` | 前缀缓存键 → 持有该内容的物理编号集合 |
 
@@ -18,8 +20,8 @@
 独立的问题。例如请求结束后，已缓存的块仍可命中。只有完全空闲的块不足时才回收它。
 此时 Offload 可以临时持有该块，无需创建请求。
 
-调度器负责保存每个请求各缓存组的物理编号，计算前缀哈希、
-把 token 范围转换成逻辑块号，以及确认设备工作已完成。下文以省略方法体的
+调度器给出每组 token 范围、计算前缀哈希并确认设备工作已完成。
+管理器按各组策略计算逻辑块号并更新绑定。下文以省略方法体的
 Rust 签名描述接口，组合示例说明调度器如何使用它们。当前范围不含部分块命中、
 跨线程调度、GPU 存储分配或 Python 绑定。
 
@@ -160,6 +162,55 @@ impl PrefixCache {
 
 ## 5. KVCacheManager
 
+### 请求接口
+
+调度器保存每个请求的 [RequestKVState](../src/request.rs)，让同一物理池上的
+请求交错执行。管理器只借用本次操作的请求。每个请求的
+[稀疏映射](../src/slots.rs) 在每个已绑定位置保存编号和初始化标记。
+所有组共享一次准备结果，每组有独立的策略、逻辑长度和 token 进度。
+
+```rust
+pub type Position = (usize, usize);
+pub enum Pattern { Full, Sliding(usize), Chunked(usize), Recurrent }
+pub struct CachePolicy { pub pattern: Pattern, pub width: usize }
+pub struct Step { pub end: usize, pub limit: usize, pub checkpoints: Vec<usize> }
+pub struct Grant { pub positions: Vec<Position>, pub blocks: Vec<BlockId> }
+
+impl RequestKVState {
+    pub fn cursor(&self) -> &[usize];
+    pub fn block(&self, p: Position) -> Option<BlockId>;
+    pub fn is_pending(&self) -> bool;
+}
+
+impl KVCacheManager {
+    pub fn open(&self, policies: Vec<CachePolicy>, prefix: Vec<usize>) -> RequestKVState;
+    pub fn prepare(&mut self, q: &mut RequestKVState, steps: Vec<Step>) -> Option<Grant>;
+    pub fn commit(&self, q: &mut RequestKVState);
+    pub fn abort(&self, q: &mut RequestKVState);
+    pub fn clear(&mut self, q: &mut RequestKVState);
+    pub fn lookup_prefix<'a>(&'a self, q: &RequestKVState, k: &CacheKey)
+        -> Option<&'a HashSet<BlockId>>;
+    pub fn reuse(&mut self, q: &mut RequestKVState, p: Position, k: &CacheKey, x: BlockId);
+    pub fn publish_prefix(&mut self, q: &RequestKVState, p: Position, k: CacheKey);
+    pub fn evict_prefix(&mut self, q: &RequestKVState, x: BlockId);
+}
+```
+
+- `prefix[g]` 以完整块计数。恢复位置初始为空。查询借用当前副本集合，
+  未命中返回 `None`。复用会再次检查键与编号的关联，取得独立引用。
+- 每个 `Step` 从该组当前进度开始，`end` 和 `limit` 都是绝对 token
+  位置的开区间上界。循环状态组的检查点用 token 下标表示。
+- `Some(grant)` 中两个向量按下标配对，只列新增绑定。两者为空也需提交或取消。
+  `None` 表示本次调度无法满足，调用方可调整工作后重试。
+- 调用方在设备完成写入后提交，取消前须确保不会再写且旧历史仍有效。
+  只有空闲请求能操作前缀或清空。结束请求前调用 `clear` 归还所有绑定。
+  直接丢弃请求不会归还引用。
+- 下列物理接口仍用于独立资源操作。在组合协议内，请求持有的绑定由请求接口
+  统一管理。异步任务按约定另行取得和归还引用。调用方不得绕过协议改变待写块的
+  引用或可见性。[请求测试](../tests/request.rs) 演示了完整的调用顺序。
+
+### 物理接口
+
 ```rust
 impl KVCacheManager {
     pub fn new(num_blocks: usize) -> Self;
@@ -277,6 +328,39 @@ fn offload(key: CacheKey) {
 ```
 
 ## 验证范围
+
+### 从可执行代码到组合语义
+
+验证构建直接引入 [adt.rs](adt.rs)。[refinement.rs](../src/refinement.rs)
+给出抽象函数。物理块号映射为自然数，`ref_cnt` 映射为多重集中的出现次数，
+反向索引的所有别名构成缓存关系。键按组号和字节串单射编码。
+这个编码只存在于证明中。它保留给定键的相等性，实际内容到摘要的映射仍由调用方保证。
+
+`represents` 要求物理池一致、每个请求的凭证对应其绑定、所有请求与外部引用
+共同满足全局不变量。证明中的请求序列记录调用方持有的对象。运行时没有请求注册表。
+
+1. `new` 建立空池，`open` 建立 `Session::open_at`。`start` 证明对任意匹配配置的
+   请求集合，初态等于组合规格的 `open`，原有引用归外部持有。
+2. [策略](../src/policy.rs) 计算输入、写入、预留和过期边界。
+   [预检](../src/request/preview.rs) 只在临时表中扣减过期绑定的引用。
+   每次扣减对应 `Take`，归零时才增加可用容量。其他请求或任务的引用仍然生效。
+3. [计划](../src/request/plan.rs) 证明成功等价于 `fits`。扫描过的位置均满足
+   输入和独占条件，收集的位置无重复，恰好等于已扫描范围内的 `missing`。
+   [执行](../src/request/apply.rs) 在此之后才归还引用、增长、分配和绑定。
+   拒绝时两个 Rust 对象原样保留。成功时，按实际返回顺序配对的位置和编号满足
+   `Backing::prepare`。证明允许被回收的编号立即再次分配。
+4. [提交和取消](../src/request/finish.rs) 及[前缀操作](../src/request/cache.rs)
+   与准备一样，方法的后置条件直接给出 `Session::step`，包含实际返回值。
+   提交只扫描本次写入区间，预留部分不因提交变为可读。
+5. `lift` 将任一方法的局部结果放回原请求序列，证明抽象后继满足
+   `KVCacheManager::step` 和 `contract`，保持 `represents` 及已有的键一致性。
+   逐步应用即可连接到 `history_iff`。`task_acquired`、`task_completed`
+   分别把底层 `touch` 和 `free` 的计数变化接到任务边界。
+
+精化方向是每个合法具体调用产生一个允许的抽象结果。分配器可以固定选块顺序。
+准备成功与可行性之间额外证明了双向等价。合法调用须满足
+[组合接口前提](MANAGER.md)、同池归属、整数表示范围与设备完成契约。
+没有验证调度器调用方、实际张量、并发访问或分配失败导致的进程中止。
 
 ### 引用计数等于未归还的凭证数
 

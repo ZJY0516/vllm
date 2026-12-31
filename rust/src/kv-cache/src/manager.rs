@@ -73,6 +73,7 @@ impl KVCacheManager {
         &&& pool.well_formed()
         &&& cache.well_formed()
         &&& pool.size() <= usize::MAX
+        &&& pool.size() <= u32::MAX
         &&& forall|id: BlockId| #[trigger] cache.links().contains_key(id) ==>
             pool.valid(id)
         &&& forall|id: BlockId| #[trigger] pool.stack().contains(id) ==
@@ -96,17 +97,36 @@ impl KVCacheManager {
         ensures
             m.consistent(), m.outstanding() == Multiset::empty(),
             m.pool().size() == num_blocks, m.available() == num_blocks,
+            m.state().initial(num_blocks as nat), m.state().valid(),
     {
         let tracked (Tracked(instance), Tracked(outstanding), _) =
             references::Instance::new();
-        Self {
+        let m = Self {
             #[cfg(verus_keep_ghost)]
             instance: Tracked(instance),
             #[cfg(verus_keep_ghost)]
             outstanding: Tracked(outstanding),
             pool: BlockPool::new(num_blocks),
             cache: PrefixCache::new(),
+        };
+        proof {
+            m.facts();
+            m.capacity();
+            assert(m.state().cache =~= Set::empty());
+            assert forall|b: nat| #[trigger] m.state().refs.count(b) == 0 by {
+                if b < num_blocks {
+                    assert(m.pool.refs(crate::refinement::id(b)) == 0);
+                }
+            }
+            assert(m.state().refs =~= crate::adt::Batch::empty());
         }
+        m
+    }
+
+    pub(crate) fn prefix(&self) -> (index: &PrefixCache)
+        ensures *index == self.cache(),
+    {
+        &self.cache
     }
 
     pub fn block(&self, id: BlockId) -> (b: Option<&Block>)
@@ -145,43 +165,10 @@ impl KVCacheManager {
                 == (self.pool().valid(id) && self.pool().refs(id) == 0),
     {
         proof {
-            broadcast use vstd::seq_lib::lemma_seq_concat_contains_all_elements;
-            self.pool.unique_stack();
-            self.cache.unique_queue();
-            let ids = self.pool.stack() + self.cache.queue();
-            let indices = ids.map_values(|id: BlockId| id.0 as int);
-            let all = Set::<int>::range(0, self.pool.size() as int);
-            assert forall|i: int| #![auto] 0 <= i < ids.len() implies
-                self.pool.valid(ids[i]) by {
-                if i < self.pool.stack().len() {
-                    assert(self.pool.stack()[i] == ids[i]);
-                    assert(self.pool.stack().contains(ids[i]));
-                } else {
-                    assert(self.cache.queue()[i - self.pool.stack().len()] == ids[i]);
-                    assert(self.cache.queue().contains(ids[i]));
-                }
-            }
-            let free = self.pool.stack();
-            let idle = self.cache.queue();
-            assert forall|i: int, j: int| 0 <= i < j < ids.len() implies
-                ids[i] != ids[j] by {
-                if j < free.len() {
-                    assert(free[i] != free[j]);
-                } else if i >= free.len() {
-                    assert(idle[i - free.len()] != idle[j - free.len()]);
-                } else {
-                    assert(free.contains(ids[i]));
-                    assert(idle.contains(ids[j]));
-                }
-            }
-            assert(ids.no_duplicates());
-            ids.unique_seq_to_set();
-            ids.lemma_no_duplicates_injective(|id: BlockId| id.0 as int);
-            indices.unique_seq_to_set();
-            indices.to_set_ensures();
-            vstd::set_lib::range_set_properties(0int, self.pool.size() as int);
-            assert(indices.to_set().subset_of(all));
-            vstd::set_lib::lemma_len_subset(indices.to_set(), all);
+            self.capacity();
+            let xs = self.pool.stack() + self.cache.queue();
+            xs.unique_seq_to_set();
+            vstd::set_lib::lemma_len_subset(self.state().available(), self.state().blocks);
         }
         self.num_free() + self.num_evictable()
     }
@@ -546,6 +533,9 @@ impl KVCacheManager {
             final(self).pool() == old(self).pool(),
             final(self).cache().queue() == old(self).cache().queue(),
             final(self).cache().hits(key.deep_view()).contains(id),
+            forall|k: (usize, Seq<u8>)| #![auto] final(self).cache().hits(k) ==
+                if k == key.deep_view() { old(self).cache().hits(k).insert(id) }
+                else { old(self).cache().hits(k) },
     )]
     pub fn publish(&mut self, key: CacheKey, id: BlockId) {
         proof! {

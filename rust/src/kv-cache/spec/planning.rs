@@ -47,7 +47,7 @@ pub open spec fn targets(w: Work) -> Set<Pos>
     }
 }
 
-pub(super) proof fn target_iff(w: Work, p: Pos)
+pub proof fn target_iff(w: Work, p: Pos)
     ensures targets(w).contains(p) ==
         (p.0 < w.len() && w[p.0 as int].demand().mutable().contains(p.1)),
     decreases w.len(),

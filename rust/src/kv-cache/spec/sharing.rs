@@ -8,7 +8,7 @@ use vstd::prelude::*;
 
 use super::composition::{self, Keys, Op};
 use super::request::{Pos, RequestKVState};
-use super::{properties, Batch, Block, Key, Reply, State};
+use super::{Batch, Block, Key, Reply, State, properties};
 
 verus! {
 

@@ -8,7 +8,7 @@ use vstd::arithmetic::mul::lemma_mul_inequality;
 use vstd::prelude::*;
 
 use super::planning::{self, Work};
-use super::policy::{boundary, CachePolicy, Pattern, Role, Step};
+use super::policy::{CachePolicy, Pattern, Role, Step, boundary};
 use super::request::{Pos, RequestKVState};
 
 verus! {

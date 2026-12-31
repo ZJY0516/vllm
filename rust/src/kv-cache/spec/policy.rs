@@ -4,8 +4,7 @@
 //! Logical requirements for a scheduled range, independent of physical placement.
 
 use vstd::arithmetic::div_mod::{
-    lemma_div_by_multiple, lemma_div_by_multiple_is_strongly_ordered,
-    lemma_div_is_ordered,
+    lemma_div_by_multiple, lemma_div_by_multiple_is_strongly_ordered, lemma_div_is_ordered,
 };
 use vstd::prelude::*;
 

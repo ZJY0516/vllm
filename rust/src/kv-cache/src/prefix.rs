@@ -129,6 +129,11 @@ pub struct PrefixCache {
 }
 
 impl PrefixCache {
+    pub proof fn nonempty(&self, id: BlockId)
+        requires self.well_formed(), self.cached(id),
+        ensures self.links()[id].deep_view().len() > 0,
+    {}
+
     pub(crate) proof fn unique_queue(&self)
         requires self.well_formed(),
         ensures self.queue().no_duplicates(),
@@ -329,7 +334,26 @@ impl PrefixCache {
         self.evictable.remove(id)
     }
 
-    fn lookup_set(&self, key: &CacheKey) -> (set: Option<&HashSet<BlockId>>)
+    pub(crate) fn contains(&self, k: &CacheKey, x: BlockId) -> (r: bool)
+        requires self.well_formed(),
+        ensures r == self.hits(k.deep_view()).contains(x),
+    {
+        proof { key_equality(); }
+        match self.lookup_set(k) {
+            Some(set) => set.contains(&x),
+            None => false,
+        }
+    }
+
+    pub(crate) fn is_cached(&self, id: BlockId) -> (b: bool)
+        requires self.well_formed(),
+        ensures b == self.cached(id),
+    {
+        proof { key_equality(); }
+        self.by_block.contains_key(&id)
+    }
+
+    pub(crate) fn lookup_set(&self, key: &CacheKey) -> (set: Option<&HashSet<BlockId>>)
         requires self.well_formed(),
         ensures
             set.is_some() ==> set.unwrap().deep_view() == self.hits(key.deep_view())

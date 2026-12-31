@@ -8,7 +8,7 @@ use vstd::prelude::*;
 
 use super::properties::{self, Event};
 use super::request::Pos;
-use super::sharing::{self, sum, World};
+use super::sharing::{self, World, sum};
 use super::{Batch, Block, Call, Reply, State};
 
 verus! {

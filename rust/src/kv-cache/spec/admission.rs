@@ -7,7 +7,7 @@ use vstd::prelude::*;
 
 use super::composition::{self, Keys, Op};
 use super::planning::{self, Work};
-use super::policy::{extent_iff, Role};
+use super::policy::{Role, extent_iff};
 use super::provision::Backing;
 use super::request::{Pos, RequestKVState};
 use super::{Batch, Block, Reply};

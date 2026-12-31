@@ -6,7 +6,7 @@
 use vstd::prelude::*;
 
 use super::request::{Pos, RequestKVState};
-use super::{properties, Batch, Block, Call, Key, Reply, State};
+use super::{Batch, Block, Call, Key, Reply, State, properties};
 
 verus! {
 
