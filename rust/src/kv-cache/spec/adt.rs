@@ -7,7 +7,11 @@ use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
 pub mod axioms;
+pub mod composition;
 pub mod properties;
+pub mod reachability;
+pub mod request;
+pub mod sharing;
 
 verus! {
 
