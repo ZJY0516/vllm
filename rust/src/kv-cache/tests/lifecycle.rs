@@ -215,3 +215,28 @@ fn in_flight_offload_protects_a_prefix_after_window_removal() {
     assert_eq!(manager.allocate(1).unwrap(), [id]);
     assert!(manager.lookup(&key(0, 1)).next().is_none());
 }
+
+#[test]
+fn removing_and_releasing_middle_candidates_preserves_other_replicas() {
+    let mut manager = KVCacheManager::new(4);
+    let ids = manager.allocate(4).unwrap();
+    let [a, b, c, d] = ids[..] else {
+        unreachable!()
+    };
+    let k = key(0, 1);
+    for &id in &ids {
+        manager.publish(k.clone(), id);
+    }
+    manager.free(&ids);
+    manager.touch(&[b, b]);
+    manager.evict(c);
+    manager.free(&[b, b]);
+    assert_eq!((manager.num_free(), manager.num_evictable()), (1, 3));
+    assert_eq!(manager.allocate(1).unwrap(), [c]);
+    for id in [a, d, b] {
+        assert_eq!(manager.allocate(1).unwrap(), [id]);
+        assert!(!manager.lookup(&k).any(|hit| hit == id));
+        assert_eq!(manager.lookup(&k).count(), manager.num_available());
+    }
+    assert!(manager.allocate(1).is_none());
+}
