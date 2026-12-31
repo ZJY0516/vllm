@@ -11,12 +11,12 @@ verus! {
 
 pub type Pos = (nat, nat);
 
-pub ghost struct RequestKVState {
+pub ghost struct RequestLayout {
     pub lengths: Seq<nat>,
     pub slots: Map<Pos, Block>,
 }
 
-impl RequestKVState {
+impl RequestLayout {
     pub open spec fn empty(groups: nat) -> Self {
         Self { lengths: Seq::new(groups, |_: int| 0nat), slots: Map::empty() }
     }
@@ -123,7 +123,7 @@ impl RequestKVState {
     }
 }
 
-impl RequestKVState {
+impl RequestLayout {
     pub open spec fn ready(self, ps: Seq<Pos>) -> bool {
         &&& ps.no_duplicates()
         &&& forall|p: Pos| #[trigger] ps.contains(p) ==> self.vacant(p)

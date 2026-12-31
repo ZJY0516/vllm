@@ -52,7 +52,7 @@ proof fn transfer(
     assert(dst.multiset() =~= old(dst).multiset().add(ids.to_multiset()));
 }
 
-impl RequestKVState {
+impl RequestCache {
     #[verifier::loop_isolation(false)]
     fn detach(&mut self, ps: &[Position])
         requires old(self).slots.wf(),
@@ -99,9 +99,9 @@ impl RequestKVState {
     }
 
     #[verifier::loop_isolation(false)]
-    fn grow(&mut self, steps: &[Step])
+    fn grow(&mut self, m: &KVCacheManager, steps: &[Step])
         requires
-            old(self).session().valid(old(self).config()),
+            old(self).valid(m),
             old(self).session().matches_work(
                 old(self).config(), old(self).work(steps@)),
         ensures
@@ -132,7 +132,7 @@ impl RequestKVState {
             decreases steps.len() - i,
         {
             assert(w[i as int].valid());
-            let n = self.policies[i].length(&steps[i]);
+            let n = m.policies()[i].length(&steps[i]);
             if self.lengths[i] < n { self.lengths.set(i, n); }
             i += 1;
         }
@@ -152,8 +152,7 @@ impl RequestKVState {
                 old(self).session().req.bind_all(positions(ps@), blocks(ids@)),
             final(self).session().initialized == old(self).session().initialized,
             final(self).cursor == old(self).cursor,
-            final(self).policies == old(self).policies,
-            final(self).keys == old(self).keys,
+            final(self).config() == old(self).config(),
             final(self).permits == old(self).permits,
     {
         let ghost q = old(self).session().req;
@@ -192,14 +191,14 @@ impl KVCacheManager {
                 .released(positions(ps@).to_set()).req.held()
                 .add(blocks(ids@).to_multiset()),
         ensures
-            final(self).instance_id() == old(self).instance_id(),
+            final(self).same_manager(old(self)),
             final(q).valid(final(self)), final(q).config() == old(q).config(),
             final(q).backing(final(self)) ==
                 old(q).backing(old(self)).released(positions(ps@).to_set()),
             final(q).session().cursor == old(q).session().cursor,
             final(q).session().pending.is_none(),
     )]
-    pub(super) fn release(&mut self, q: &mut RequestKVState, ps: &[Position], ids: &[BlockId]) {
+    pub(super) fn release(&mut self, q: &mut RequestCache, ps: &[Position], ids: &[BlockId]) {
         proof_decl! {
             let ghost s = old(q).backing(old(self));
             let ghost t = s.released(positions(ps@).to_set());
@@ -232,15 +231,15 @@ impl KVCacheManager {
         requires old(q).can_prepare(old(self), steps@),
         ensures
             final(q).valid(final(self)), final(q).config() == old(q).config(),
-            final(self).instance_id() == old(self).instance_id(),
+            final(self).same_manager(old(self)),
             r.is_none() ==> *final(self) == *old(self) && *final(q) == *old(q),
             old(q).session().step(old(q).config(), old(self).state(),
                 Command::Prepare(old(q).work(steps@)), Outcome::Prepared(grant(r)),
                 final(self).state(), final(q).session()),
     )]
-    pub fn prepare(&mut self, q: &mut RequestKVState, steps: Vec<Step>) -> Option<Grant> {
+    pub fn prepare(&mut self, q: &mut RequestCache, steps: Vec<Step>) -> Option<Grant> {
         assert!(!q.is_pending());
-        let remove = q.expired(&steps);
+        let remove = q.expired(self, &steps);
         let preview = q.preview(self, &remove);
         proof_decl! {
             let ghost s = old(q).backing(old(self));
@@ -276,7 +275,7 @@ impl KVCacheManager {
             assert(q.work(steps@) =~= w);
             assert(q.session().matches_work(c, w));
         }
-        q.grow(&steps);
+        q.grow(self, &steps);
         proof_decl! {
             let ghost staged = *self;
             let tracked batch;

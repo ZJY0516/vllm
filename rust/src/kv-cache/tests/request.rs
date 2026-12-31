@@ -26,10 +26,41 @@ fn key() -> CacheKey {
 }
 
 #[test]
+fn requests_share_group_widths_and_advance_independently() {
+    let window = CachePolicy {
+        pattern: Pattern::Sliding(8),
+        width: 2,
+    };
+    let mut m = KVCacheManager::new(3, vec![full(), window]);
+    let mut a = m.open(vec![0, 0]);
+    let b = m.open(vec![2, 4]);
+    assert_eq!(b.cursor(), &[8, 8]);
+    let grant = m.prepare(&mut a, vec![step(4, 4), step(4, 4)]).unwrap();
+    assert_eq!(grant.blocks.len(), 3);
+    m.commit(&mut a);
+    assert_eq!(a.cursor(), &[4, 4]);
+    assert_eq!(b.cursor(), &[8, 8]);
+    m.clear(&mut a);
+}
+
+#[test]
+#[should_panic]
+fn manager_rejects_an_invalid_group_before_open() {
+    KVCacheManager::new(1, vec![CachePolicy { width: 0, ..full() }]);
+}
+
+#[test]
+#[should_panic]
+fn open_requires_one_prefix_per_group() {
+    let m = KVCacheManager::new(1, vec![full(), full()]);
+    let _ = m.open(vec![0]);
+}
+
+#[test]
 fn prefix_restore_shares_but_lookup_and_rejected_prepare_do_not() {
-    let mut m = KVCacheManager::new(2);
-    let mut a = m.open(vec![full()], vec![0]);
-    let mut b = m.open(vec![full()], vec![1]);
+    let mut m = KVCacheManager::new(2, vec![full()]);
+    let mut a = m.open(vec![0]);
+    let mut b = m.open(vec![1]);
     let first = m.prepare(&mut a, vec![step(4, 4)]).unwrap();
     let x = first.blocks[0];
     m.commit(&mut a);
@@ -64,12 +95,12 @@ fn prefix_restore_shares_but_lookup_and_rejected_prepare_do_not() {
 
 #[test]
 fn rejection_does_not_apply_tentative_releases_or_grow_another_group() {
-    let mut m = KVCacheManager::new(2);
     let chunk = CachePolicy {
         pattern: Pattern::Chunked(4),
         width: 4,
     };
-    let mut q = m.open(vec![chunk, full()], vec![0, 0]);
+    let mut m = KVCacheManager::new(2, vec![chunk, full()]);
+    let mut q = m.open(vec![0, 0]);
     m.prepare(&mut q, vec![step(4, 4), step(4, 4)]).unwrap();
     m.commit(&mut q);
     let x = q.block((0, 0)).unwrap();
@@ -92,12 +123,12 @@ fn rejection_does_not_apply_tentative_releases_or_grow_another_group() {
 
 #[test]
 fn external_task_prevents_recycling_until_last_release() {
-    let mut m = KVCacheManager::new(1);
     let window = CachePolicy {
         pattern: Pattern::Sliding(1),
         width: 2,
     };
-    let mut q = m.open(vec![window], vec![0]);
+    let mut m = KVCacheManager::new(1, vec![window]);
+    let mut q = m.open(vec![0]);
     let x = m.prepare(&mut q, vec![step(2, 2)]).unwrap().blocks[0];
     m.commit(&mut q);
     m.touch(&[x, x]);
@@ -113,8 +144,8 @@ fn external_task_prevents_recycling_until_last_release() {
 
 #[test]
 fn abort_keeps_reservations_and_retry_requires_exclusive_access() {
-    let mut m = KVCacheManager::new(2);
-    let mut q = m.open(vec![full()], vec![0]);
+    let mut m = KVCacheManager::new(2, vec![full()]);
+    let mut q = m.open(vec![0]);
     let grant = m.prepare(&mut q, vec![step(3, 8)]).unwrap();
     assert_eq!(grant.positions, [(0, 0), (0, 1)]);
     m.abort(&mut q);
@@ -136,12 +167,12 @@ fn abort_keeps_reservations_and_retry_requires_exclusive_access() {
 
 #[test]
 fn recurrent_keeps_only_checkpoints_final_state_and_lookahead() {
-    let mut m = KVCacheManager::new(4);
     let recurrent = CachePolicy {
         pattern: Pattern::Recurrent,
         width: 1,
     };
-    let mut q = m.open(vec![recurrent], vec![0]);
+    let mut m = KVCacheManager::new(4, vec![recurrent]);
+    let mut q = m.open(vec![0]);
     let mut work = step(8, 9);
     work.checkpoints = vec![4, 1, 4, 7];
     let grant = m.prepare(&mut q, vec![work]).unwrap();
@@ -159,10 +190,10 @@ fn recurrent_keeps_only_checkpoints_final_state_and_lookahead() {
 
 #[test]
 fn lookup_falls_back_to_the_remaining_replica_without_acquiring_it() {
-    let mut m = KVCacheManager::new(2);
-    let mut a = m.open(vec![full()], vec![0]);
-    let mut b = m.open(vec![full()], vec![0]);
-    let mut reader = m.open(vec![full()], vec![1]);
+    let mut m = KVCacheManager::new(2, vec![full()]);
+    let mut a = m.open(vec![0]);
+    let mut b = m.open(vec![0]);
+    let mut reader = m.open(vec![1]);
     let x = m.prepare(&mut a, vec![step(4, 4)]).unwrap().blocks[0];
     let y = m.prepare(&mut b, vec![step(4, 4)]).unwrap().blocks[0];
     for request in [&mut a, &mut b] {
@@ -188,9 +219,9 @@ fn lookup_falls_back_to_the_remaining_replica_without_acquiring_it() {
 #[test]
 #[should_panic]
 fn stale_hit_cannot_be_reused_after_eviction() {
-    let mut m = KVCacheManager::new(1);
-    let mut a = m.open(vec![full()], vec![0]);
-    let mut b = m.open(vec![full()], vec![1]);
+    let mut m = KVCacheManager::new(1, vec![full()]);
+    let mut a = m.open(vec![0]);
+    let mut b = m.open(vec![1]);
     let x = m.prepare(&mut a, vec![step(4, 4)]).unwrap().blocks[0];
     m.commit(&mut a);
     m.publish_prefix(&a, (0, 0), key());
@@ -201,12 +232,12 @@ fn stale_hit_cannot_be_reused_after_eviction() {
 
 #[test]
 fn window_crosses_a_partial_block_and_an_empty_step_does_not_write() {
-    let mut m = KVCacheManager::new(2);
     let window = CachePolicy {
         pattern: Pattern::Sliding(3),
         width: 4,
     };
-    let mut q = m.open(vec![window], vec![0]);
+    let mut m = KVCacheManager::new(2, vec![window]);
+    let mut q = m.open(vec![0]);
     let ids = m.prepare(&mut q, vec![step(5, 8)]).unwrap().blocks;
     m.commit(&mut q);
     assert!(m.prepare(&mut q, vec![step(5, 5)]).unwrap().blocks.is_empty());
@@ -225,8 +256,8 @@ fn window_crosses_a_partial_block_and_an_empty_step_does_not_write() {
 #[test]
 #[should_panic]
 fn a_partial_tail_is_not_publishable() {
-    let mut m = KVCacheManager::new(1);
-    let mut q = m.open(vec![full()], vec![0]);
+    let mut m = KVCacheManager::new(1, vec![full()]);
+    let mut q = m.open(vec![0]);
     m.prepare(&mut q, vec![step(3, 3)]).unwrap();
     m.commit(&mut q);
     m.publish_prefix(&q, (0, 0), key());

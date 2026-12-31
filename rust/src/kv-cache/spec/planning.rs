@@ -8,7 +8,7 @@ use vstd::prelude::*;
 use super::composition::{self, Keys, Op};
 use super::policy::{CachePolicy, Requirements, Role, Step};
 use super::provision::Backing;
-use super::request::{Pos, RequestKVState};
+use super::request::{Pos, RequestLayout};
 use super::{Batch, Block, Reply, State};
 
 verus! {
@@ -214,7 +214,7 @@ impl Backing {
         let s = self.pool;
         let q = self.req;
         composition::total(s, q, keys, op);
-        let (r, pool, req) = choose|r: Reply, pool: State, req: RequestKVState|
+        let (r, pool, req) = choose|r: Reply, pool: State, req: RequestLayout|
             #[trigger] op.step(s, q, keys, r, pool, req);
         if let Reply::Allocation(result) = r {
             composition::allocation(s, q, keys, ps, result, pool, req, other);

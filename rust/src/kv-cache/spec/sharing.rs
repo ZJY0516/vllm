@@ -7,12 +7,12 @@
 use vstd::prelude::*;
 
 use super::composition::{self, Keys, Op};
-use super::request::{Pos, RequestKVState};
+use super::request::{Pos, RequestLayout};
 use super::{Batch, Block, Key, Reply, State, properties};
 
 verus! {
 
-pub type Requests = Seq<RequestKVState>;
+pub type Requests = Seq<RequestLayout>;
 
 pub open spec fn sum(qs: Requests) -> Batch
     decreases qs.len(),
@@ -24,7 +24,7 @@ pub open spec fn sum(qs: Requests) -> Batch
     }
 }
 
-pub(super) proof fn replace(qs: Requests, i: int, u: RequestKVState)
+pub(super) proof fn replace(qs: Requests, i: int, u: RequestLayout)
     requires 0 <= i < qs.len(),
     ensures
         qs[i].held().subset_of(sum(qs)),
@@ -149,11 +149,11 @@ pub proof fn start(pool: State, n: nat, count: nat, groups: nat) -> (w: World)
     ensures
         w.valid(Batch::empty()), w.pool == pool, w.requests.len() == count,
         forall|i: int| 0 <= i < count ==>
-            #[trigger] w.requests[i] == RequestKVState::empty(groups),
+            #[trigger] w.requests[i] == RequestLayout::empty(groups),
 {
     properties::initial_valid(pool, n);
-    let qs = Seq::new(count, |_: int| RequestKVState::empty(groups));
-    RequestKVState::empty(groups).empty_held();
+    let qs = Seq::new(count, |_: int| RequestLayout::empty(groups));
+    RequestLayout::empty(groups).empty_held();
     empty_sum(qs);
     assert(pool.refs =~= sum(qs).add(Batch::empty()));
     World { pool, requests: qs }
@@ -170,7 +170,7 @@ pub proof fn total(w: World, ctx: Context, i: int, op: Op, outside: Batch)
     replace(qs, i, q);
     composition::total(w.pool, q, ctx(i), op);
     if op.allowed(w.pool, q, ctx(i)) {
-        let (r, pool, u) = choose|r: Reply, pool: State, u: RequestKVState|
+        let (r, pool, u) = choose|r: Reply, pool: State, u: RequestLayout|
             #[trigger] op.step(w.pool, q, ctx(i), r, pool, u);
         let t = World { pool, requests: qs.update(i, u) };
         assert(w.step(ctx, Event { index: i, op, reply: r, after: t }));

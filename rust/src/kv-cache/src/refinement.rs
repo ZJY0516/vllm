@@ -8,7 +8,7 @@ use vstd::prelude::*;
 use crate::adt::manager::{Context, Event, KVCacheManager as Model};
 use crate::adt::session::{Command, Outcome};
 use crate::adt::{Batch, Block, Key, State};
-use crate::{BlockId, KVCacheManager, RequestKVState};
+use crate::{BlockId, KVCacheManager, RequestCache};
 
 verus! {
 
@@ -176,13 +176,13 @@ impl KVCacheManager {
 }
 
 // This sequence is a proof context. Rust borrows only the selected request.
-pub type Requests = Seq<RequestKVState>;
+pub type Requests = Seq<RequestCache>;
 
 impl KVCacheManager {
     pub open spec fn model(&self, qs: Requests) -> Model {
         Model {
             pool: self.state(),
-            sessions: qs.map_values(|q: RequestKVState| q.session()),
+            sessions: qs.map_values(|q: RequestCache| q.session()),
         }
     }
 
@@ -222,11 +222,11 @@ impl KVCacheManager {
     // Apply the local postcondition proved by each executable method.
     pub proof fn lift(
         &self, qs: Requests, ctx: Context, outside: Batch, i: int,
-        cmd: Command, result: Outcome, after: &Self, u: &RequestKVState,
+        cmd: Command, result: Outcome, after: &Self, u: &RequestCache,
     ) -> (e: Event)
         requires
             self.represents(qs, ctx, outside), 0 <= i < qs.len(),
-            after.instance_id() == self.instance_id(),
+            after.same_manager(self),
             u.config() == qs[i].config(), u.valid(after),
             qs[i].session().step(qs[i].config(), self.state(), cmd, result,
                 after.state(), u.session()),

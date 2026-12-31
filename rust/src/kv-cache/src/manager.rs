@@ -10,9 +10,14 @@ use vstd::tokens::{InstanceId, ValueToken};
 
 #[cfg(verus_keep_ghost)]
 use crate::permits::{Permits, references};
-use crate::{Block, BlockId, BlockPool, CacheKey, PrefixCache};
+use crate::{Block, BlockId, BlockPool, CacheKey, CachePolicy, PrefixCache};
 
 verus! {
+
+pub open spec fn valid_policies(ps: Seq<crate::adt::policy::CachePolicy>) -> bool {
+    forall|i: int| 0 <= i < ps.len() ==>
+        #[trigger] ps[i].valid(crate::adt::lifetime::next(0))
+}
 
 fn eviction_count(free: usize, evictable: usize, n: usize) -> (result: Option<usize>)
     ensures
@@ -26,6 +31,7 @@ fn eviction_count(free: usize, evictable: usize, n: usize) -> (result: Option<us
 
 /// Coordinates physical references and full-block prefix reuse in one pool.
 pub struct KVCacheManager {
+    policies: Vec<CachePolicy>,
     pool: BlockPool,
     cache: PrefixCache,
     #[cfg(verus_keep_ghost)]
@@ -35,6 +41,21 @@ pub struct KVCacheManager {
 }
 
 impl KVCacheManager {
+    pub closed spec fn policy_view(&self) -> Seq<crate::adt::policy::CachePolicy> {
+        self.policies@.map_values(|p: CachePolicy| p@)
+    }
+
+    pub(crate) fn policies(&self) -> (ps: &[CachePolicy])
+        ensures ps@.map_values(|p: CachePolicy| p@) == self.policy_view(),
+    {
+        self.policies.as_slice()
+    }
+
+    pub open spec fn same_manager(&self, other: &Self) -> bool {
+        &&& self.instance_id() == other.instance_id()
+        &&& self.policy_view() == other.policy_view()
+    }
+
     pub closed spec fn pool(&self) -> BlockPool { self.pool }
 
     pub closed spec fn cache(&self) -> PrefixCache { self.cache }
@@ -62,6 +83,7 @@ impl KVCacheManager {
 
     pub open spec fn consistent(&self) -> bool {
         &&& self.storage_consistent()
+        &&& valid_policies(self.policy_view())
         &&& forall|id: BlockId| #[trigger] self.pool().refs(id)
             == self.outstanding().count(id)
     }
@@ -92,13 +114,29 @@ impl KVCacheManager {
         self.cache.hit_iff_linked(key, id);
     }
 
-    pub fn new(num_blocks: usize) -> (m: Self)
-        requires num_blocks <= u32::MAX, crate::key_model(),
+    #[verifier::loop_isolation(false)]
+    pub fn new(num_blocks: usize, policies: Vec<CachePolicy>) -> (m: Self)
+        requires
+            num_blocks <= u32::MAX, crate::key_model(),
+            forall|i: int| 0 <= i < policies.len() ==>
+                #[trigger] policies@[i]@.valid(crate::adt::lifetime::next(0)),
         ensures
+            m.policy_view() == policies@.map_values(|p: CachePolicy| p@),
             m.consistent(), m.outstanding() == Multiset::empty(),
             m.pool().size() == num_blocks, m.available() == num_blocks,
             m.state().initial(num_blocks as nat), m.state().valid(),
     {
+        for policy in &policies {
+            assert(policy@.valid(crate::adt::lifetime::next(0)));
+            assert!(policy.width > 0);
+            match policy.pattern {
+                crate::Pattern::Sliding(w) | crate::Pattern::Chunked(w) => {
+                    assert!(w > 0);
+                },
+                crate::Pattern::Recurrent => assert!(policy.width == 1),
+                crate::Pattern::Full => {},
+            }
+        }
         let tracked (Tracked(instance), Tracked(outstanding), _) =
             references::Instance::new();
         let m = Self {
@@ -106,6 +144,7 @@ impl KVCacheManager {
             instance: Tracked(instance),
             #[cfg(verus_keep_ghost)]
             outstanding: Tracked(outstanding),
+            policies,
             pool: BlockPool::new(num_blocks),
             cache: PrefixCache::new(),
         };
@@ -207,7 +246,7 @@ impl KVCacheManager {
         requires old(self).consistent(),
         ensures
             final(self).storage_consistent(),
-            final(self).instance_id() == old(self).instance_id(),
+            final(self).same_manager(old(self)),
             final(self).outstanding() == old(self).outstanding(),
             final(self).pool().size() == old(self).pool().size(),
             final(self).allocation(old(self), n, result),
@@ -220,7 +259,7 @@ impl KVCacheManager {
             invariant
                 i <= needed <= old(self).cache.queue().len(),
                 self.consistent(),
-                self.instance_id() == old(self).instance_id(),
+                self.same_manager(old(self)),
                 self.outstanding() == old(self).outstanding(),
                 self.pool.size() == old(self).pool.size(),
                 forall|id: BlockId| self.pool.refs(id) == old(self).pool.refs(id),
@@ -263,7 +302,7 @@ impl KVCacheManager {
         requires old(self).consistent(), old(self).cache.queue().len() > 0,
         ensures
             final(self).consistent(),
-            final(self).instance_id() == old(self).instance_id(),
+            final(self).same_manager(old(self)),
             final(self).outstanding() == old(self).outstanding(),
             final(self).pool.size() == old(self).pool.size(),
             forall|b: BlockId| final(self).pool.refs(b) == old(self).pool.refs(b),
@@ -288,7 +327,7 @@ impl KVCacheManager {
             !old(self).pool.stack().contains(id), old(self).pool.refs(id) < usize::MAX,
         ensures
             final(self).storage_consistent(),
-            final(self).instance_id() == old(self).instance_id(),
+            final(self).same_manager(old(self)),
             final(self).outstanding() == old(self).outstanding(),
             final(self).pool.size() == old(self).pool.size(),
             final(self).cache.links() == old(self).cache.links(),
@@ -313,7 +352,7 @@ impl KVCacheManager {
             old(self).pool.valid(id), old(self).pool.refs(id) > 0,
         ensures
             final(self).storage_consistent(),
-            final(self).instance_id() == old(self).instance_id(),
+            final(self).same_manager(old(self)),
             final(self).outstanding() == old(self).outstanding(),
             final(self).pool.size() == old(self).pool.size(),
             final(self).cache.links() == old(self).cache.links(),
@@ -339,7 +378,7 @@ impl KVCacheManager {
             old(self).pool().can_touch(ids@),
         ensures
             final(self).storage_consistent(),
-            final(self).instance_id() == old(self).instance_id(),
+            final(self).same_manager(old(self)),
             final(self).outstanding() == old(self).outstanding(),
             final(self).pool().size() == old(self).pool().size(),
             final(self).cache().links() == old(self).cache().links(),
@@ -350,7 +389,7 @@ impl KVCacheManager {
         while i < ids.len()
             invariant
                 i <= ids.len(), self.storage_consistent(),
-                self.instance_id() == old(self).instance_id(),
+                self.same_manager(old(self)),
                 self.outstanding() == old(self).outstanding(),
                 self.pool().size() == old(self).pool().size(),
                 self.cache().links() == old(self).cache().links(),
@@ -373,7 +412,7 @@ impl KVCacheManager {
             old(self).pool().can_free(ids@),
         ensures
             final(self).storage_consistent(),
-            final(self).instance_id() == old(self).instance_id(),
+            final(self).same_manager(old(self)),
             final(self).outstanding() == old(self).outstanding(),
             final(self).pool().size() == old(self).pool().size(),
             final(self).cache().links() == old(self).cache().links(),
@@ -384,7 +423,7 @@ impl KVCacheManager {
         while i < ids.len()
             invariant
                 i <= ids.len(), self.storage_consistent(),
-                self.instance_id() == old(self).instance_id(),
+                self.same_manager(old(self)),
                 self.outstanding() == old(self).outstanding(),
                 self.pool().size() == old(self).pool().size(),
                 self.cache().links() == old(self).cache().links(),
@@ -406,7 +445,7 @@ impl KVCacheManager {
         ensures
             final(self).consistent(),
             final(self).outstanding() == old(self).outstanding(),
-            final(self).instance_id() == old(self).instance_id(),
+            final(self).same_manager(old(self)),
             final(self).pool().size() == old(self).pool().size(),
             forall|b: BlockId| final(self).pool().refs(b) == old(self).pool().refs(b),
             final(self).pool().stack() == if old(self).cache().queue().contains(id) {
@@ -436,7 +475,7 @@ impl KVCacheManager {
         requires old(self).consistent()
         ensures
             final(self).consistent(),
-            final(self).instance_id() == old(self).instance_id(),
+            final(self).same_manager(old(self)),
             final(self).pool().size() == old(self).pool().size(),
             final(self).allocation(old(self), n, result),
             permits@.instance_id() == final(self).instance_id(),
@@ -465,7 +504,7 @@ impl KVCacheManager {
         requires old(self).consistent(), old(self).pool().can_touch(ids@)
         ensures
             final(self).consistent(),
-            final(self).instance_id() == old(self).instance_id(),
+            final(self).same_manager(old(self)),
             final(self).matches_batch(permits@, ids@),
             final(self).pool().size() == old(self).pool().size(),
             final(self).cache().links() == old(self).cache().links(),
@@ -487,7 +526,7 @@ impl KVCacheManager {
         requires old(self).consistent(), old(self).matches_batch(permits, ids@)
         ensures
             final(self).consistent(),
-            final(self).instance_id() == old(self).instance_id(),
+            final(self).same_manager(old(self)),
             final(self).pool().size() == old(self).pool().size(),
             final(self).cache().links() == old(self).cache().links(),
             old(self).pool().gained(&final(self).pool(), ids@),
@@ -523,7 +562,7 @@ impl KVCacheManager {
         ensures
             final(self).consistent(),
             final(self).outstanding() == old(self).outstanding(),
-            final(self).instance_id() == old(self).instance_id(),
+            final(self).same_manager(old(self)),
             final(self).pool() == old(self).pool(),
             final(self).cache().queue() == old(self).cache().queue(),
             final(self).cache().hits(key.deep_view()).contains(id),

@@ -6,7 +6,7 @@
 use vstd::prelude::*;
 
 use super::composition::Op;
-use super::request::{Pos, RequestKVState};
+use super::request::{Pos, RequestLayout};
 use super::sharing::{self, Context, Event, Requests, World};
 use super::{Batch, Block, Call, Key, Reply, State};
 
@@ -114,7 +114,7 @@ proof fn install(
         let r = Reply::Allocation(Some(ids));
         assert(pool.step(q.held(), Call::Allocate(1), r, fresh));
         let mid = advance(w, ctx, s, i, Op::Allocate(ps), r, fresh);
-        reveal_with_fuel(RequestKVState::bind_all, 2);
+        reveal_with_fuel(RequestLayout::bind_all, 2);
         assert(mid.requests[i] == q.bind(p, b));
         let t = State { cache: fresh.cache.insert((label(b), b)), ..fresh };
         assert forall|v: Block| #[trigger] t.refs.count(v) > 0 implies
@@ -138,7 +138,7 @@ pub open spec fn initial(w: World, n: nat, groups: nat) -> bool {
     &&& w.pool.initial(n)
     &&& w.valid(Batch::empty())
     &&& forall|i: int| 0 <= i < w.requests.len() ==>
-        #[trigger] w.requests[i] == RequestKVState::empty(groups)
+        #[trigger] w.requests[i] == RequestLayout::empty(groups)
 }
 
 // Restore rows in order. Within one row grow its groups before installing
@@ -152,7 +152,7 @@ proof fn build(
         fits(qs, w.pool.blocks, groups, ctx, label),
         0 <= i < qs.len(), g <= groups,
         forall|j: int| i < j < qs.len() ==>
-            #[trigger] qs[j] == RequestKVState::empty(groups),
+            #[trigger] qs[j] == RequestLayout::empty(groups),
         forall|j: int| g <= j < qs[i].lengths.len() ==>
             #[trigger] qs[i].lengths[j] == 0,
     ensures
@@ -193,7 +193,7 @@ proof fn build(
             prev[i].empty_held();
             advance(w, ctx, s, i, op, Reply::Done, s.pool)
         } else {
-            assert(q.lengths =~= RequestKVState::empty(groups).lengths);
+            assert(q.lengths =~= RequestLayout::empty(groups).lengths);
             if i > 0 {
                 build(w, ctx, n, groups, label, qs, i - 1, groups)
             } else {

@@ -9,14 +9,14 @@ use super::composition::{Keys, Op};
 use super::planning::{self, Work};
 use super::policy::{Role, Step};
 use super::provision::Backing;
-use super::request::{Pos, RequestKVState};
+use super::request::{Pos, RequestLayout};
 use super::{Batch, Block, Reply, State};
 
 verus! {
 
 impl Backing {
     pub open spec fn released(self, remove: Set<Pos>) -> Backing {
-        let req = RequestKVState {
+        let req = RequestLayout {
             slots: self.req.slots.remove_keys(remove),
             ..self.req
         };

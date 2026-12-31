@@ -5,7 +5,7 @@
 
 use vstd::prelude::*;
 
-use super::request::{Pos, RequestKVState};
+use super::request::{Pos, RequestLayout};
 use super::{Batch, Block, Call, Key, Reply, State, properties};
 
 verus! {
@@ -24,14 +24,14 @@ pub ghost enum Op {
     Evict(Block),
 }
 
-pub open spec fn consistent(s: State, q: RequestKVState, others: Batch) -> bool {
+pub open spec fn consistent(s: State, q: RequestLayout, others: Batch) -> bool {
     &&& s.valid()
     &&& q.valid()
     &&& s.refs == q.held().add(others)
 }
 
 impl Op {
-    pub open spec fn allowed(self, s: State, q: RequestKVState, keys: Keys) -> bool {
+    pub open spec fn allowed(self, s: State, q: RequestLayout, keys: Keys) -> bool {
         match self {
             Op::Grow(g, n) => g < q.lengths.len() && q.lengths[g as int] <= n,
             Op::Allocate(ps) => q.ready(ps),
@@ -42,7 +42,7 @@ impl Op {
         }
     }
 
-    pub open spec fn resource(self, q: RequestKVState, keys: Keys) -> Option<Call> {
+    pub open spec fn resource(self, q: RequestLayout, keys: Keys) -> Option<Call> {
         match self {
             Op::Grow(_, _) => None,
             Op::Allocate(ps) => Some(Call::Allocate(ps.len())),
@@ -55,21 +55,21 @@ impl Op {
         }
     }
 
-    pub open spec fn update(self, q: RequestKVState, r: Reply) -> RequestKVState {
+    pub open spec fn update(self, q: RequestLayout, r: Reply) -> RequestLayout {
         match (self, r) {
             (Op::Grow(g, n), _) => q.grow(g, n),
             (Op::Allocate(ps), Reply::Allocation(Some(ids))) => q.bind_all(ps, ids),
             (Op::Reuse(p, b), _) => q.bind(p, b),
             (Op::Take(p), _) => q.take(p),
-            (Op::Clear, _) => RequestKVState::empty(q.lengths.len()),
+            (Op::Clear, _) => RequestLayout::empty(q.lengths.len()),
             _ => q,
         }
     }
 
     // All changes, including the whole allocation batch, take place in one step.
     pub open spec fn step(
-        self, s: State, q: RequestKVState, keys: Keys, r: Reply,
-        t: State, u: RequestKVState,
+        self, s: State, q: RequestLayout, keys: Keys, r: Reply,
+        t: State, u: RequestLayout,
     ) -> bool {
         &&& q.valid()
         &&& self.allowed(s, q, keys)
@@ -82,7 +82,7 @@ impl Op {
     }
 }
 
-proof fn enabled(s: State, q: RequestKVState, keys: Keys, op: Op, c: Call)
+proof fn enabled(s: State, q: RequestLayout, keys: Keys, op: Op, c: Call)
     requires
         s.valid(), q.valid(), q.held().subset_of(s.refs),
         op.allowed(s, q, keys), op.resource(q, keys) == Some(c),
@@ -98,9 +98,9 @@ proof fn enabled(s: State, q: RequestKVState, keys: Keys, op: Op, c: Call)
     }
 }
 
-pub proof fn total(s: State, q: RequestKVState, keys: Keys, op: Op)
+pub proof fn total(s: State, q: RequestLayout, keys: Keys, op: Op)
     ensures (s.valid() && q.valid() && q.held().subset_of(s.refs)
-        && op.allowed(s, q, keys)) == (exists|r: Reply, t: State, u: RequestKVState|
+        && op.allowed(s, q, keys)) == (exists|r: Reply, t: State, u: RequestLayout|
             op.step(s, q, keys, r, t, u)),
 {
     if s.valid() && q.valid() && q.held().subset_of(s.refs) && op.allowed(s, q, keys) {
@@ -115,7 +115,7 @@ pub proof fn total(s: State, q: RequestKVState, keys: Keys, op: Op)
     }
 }
 
-proof fn delta(s: State, q: RequestKVState, keys: Keys, op: Op, c: Call, r: Reply)
+proof fn delta(s: State, q: RequestLayout, keys: Keys, op: Op, c: Call, r: Reply)
     requires
         q.valid(), op.allowed(s, q, keys), op.resource(q, keys) == Some(c),
         properties::reply_law(s, c, r),
@@ -140,8 +140,8 @@ proof fn delta(s: State, q: RequestKVState, keys: Keys, op: Op, c: Call, r: Repl
 }
 
 pub proof fn preserves(
-    s: State, q: RequestKVState, keys: Keys, op: Op, r: Reply,
-    t: State, u: RequestKVState, others: Batch,
+    s: State, q: RequestLayout, keys: Keys, op: Op, r: Reply,
+    t: State, u: RequestLayout, others: Batch,
 )
     requires consistent(s, q, others), op.step(s, q, keys, r, t, u),
     ensures
@@ -169,7 +169,7 @@ pub proof fn preserves(
 impl Op {
     // Characterize the logical result by its observations at every position.
     pub open spec fn layout(
-        self, q: RequestKVState, r: Reply, u: RequestKVState,
+        self, q: RequestLayout, r: Reply, u: RequestLayout,
     ) -> bool {
         match (self, r) {
             (Op::Grow(g, n), _) => {
@@ -194,8 +194,8 @@ impl Op {
     // No reference delta is specified here. Every post-count comes from actual
     // occupied positions and the unchanged contributions of other holders.
     pub open spec fn contract(
-        self, s: State, q: RequestKVState, keys: Keys, r: Reply,
-        t: State, u: RequestKVState, others: Batch,
+        self, s: State, q: RequestLayout, keys: Keys, r: Reply,
+        t: State, u: RequestLayout, others: Batch,
     ) -> bool {
         &&& self.allowed(s, q, keys)
         &&& self.layout(q, r, u)
@@ -212,7 +212,7 @@ impl Op {
     }
 }
 
-proof fn singleton(q: RequestKVState, p: Pos, b: Block, u: RequestKVState)
+proof fn singleton(q: RequestLayout, p: Pos, b: Block, u: RequestLayout)
     requires q.valid(), q.vacant(p),
     ensures q.placed(seq![p], seq![b], u) == (u == q.bind(p, b)),
 {
@@ -223,12 +223,12 @@ proof fn singleton(q: RequestKVState, p: Pos, b: Block, u: RequestKVState)
         assert(i == 0);
     }
     q.placement_iff(ps, ids, u);
-    reveal_with_fuel(RequestKVState::bind_all, 2);
+    reveal_with_fuel(RequestLayout::bind_all, 2);
 }
 
 pub proof fn step_iff_contract(
-    s: State, q: RequestKVState, keys: Keys, op: Op, r: Reply,
-    t: State, u: RequestKVState, others: Batch,
+    s: State, q: RequestLayout, keys: Keys, op: Op, r: Reply,
+    t: State, u: RequestLayout, others: Batch,
 )
     requires consistent(s, q, others),
     ensures op.step(s, q, keys, r, t, u) == op.contract(s, q, keys, r, t, u, others),
@@ -258,7 +258,7 @@ pub proof fn step_iff_contract(
             (Op::Clear, _) => {
                 assert(u.slots.dom() =~= Set::empty());
                 assert(u.slots =~= Map::empty());
-                assert(u.lengths =~= RequestKVState::empty(q.lengths.len()).lengths);
+                assert(u.lengths =~= RequestLayout::empty(q.lengths.len()).lengths);
             },
             _ => {},
         }
@@ -278,8 +278,8 @@ pub proof fn step_iff_contract(
 }
 
 pub proof fn allocation(
-    s: State, q: RequestKVState, keys: Keys, ps: Seq<Pos>,
-    result: Option<Seq<Block>>, t: State, u: RequestKVState, others: Batch,
+    s: State, q: RequestLayout, keys: Keys, ps: Seq<Pos>,
+    result: Option<Seq<Block>>, t: State, u: RequestLayout, others: Batch,
 )
     requires
         consistent(s, q, others),

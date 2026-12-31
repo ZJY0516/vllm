@@ -72,7 +72,7 @@ pub use permits::Permits;
 pub use policy::{CachePolicy, Pattern, Step};
 pub use pool::{Block, BlockPool};
 pub use prefix::{CacheKey, PrefixCache};
-pub use request::{Grant, RequestKVState};
+pub use request::{Grant, RequestCache};
 #[cfg(verus_keep_ghost)]
 pub use request::{grant, offsets};
 pub use slots::Position;

@@ -9,7 +9,7 @@ use vstd::prelude::*;
 
 use super::planning::{self, Work};
 use super::policy::{CachePolicy, Pattern, Role, Step, boundary};
-use super::request::{Pos, RequestKVState};
+use super::request::{Pos, RequestLayout};
 
 verus! {
 
@@ -163,7 +163,7 @@ impl CachePolicy {
 }
 
 // Use each group's earliest possible start, not its scheduled end or limit.
-impl RequestKVState {
+impl RequestLayout {
     pub open spec fn releasable(self, w: Work) -> Set<Pos> {
         self.slots.dom().filter(|p: Pos| {
             &&& p.0 < w.len()

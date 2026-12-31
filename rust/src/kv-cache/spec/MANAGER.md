@@ -7,15 +7,16 @@
 | 层 | 决定什么 | 证明入口 |
 | --- | --- | --- |
 | [CachePolicy](POLICY.md) | 哪些位置需要读、写、预留，哪些已过期 | [policy.rs](policy.rs)、[lifetime.rs](lifetime.rs) |
-| [RequestKVState](REQUEST.md) | 各组的逻辑地址空间、空洞和绑定 | [request.rs](request.rs)、[composition.rs](composition.rs) |
+| [RequestLayout](REQUEST.md) | 各组的逻辑地址空间、空洞和绑定 | [request.rs](request.rs)、[composition.rs](composition.rs) |
 | [资源 ADT](ADT.md) | 池内编号、引用、可用容量和前缀索引 | [adt.rs](adt.rs)、[properties.rs](properties.rs) |
 | 组合层 | 是否接受调度、何时提交以及请求之间的影响 | [admission.rs](admission.rs)、[session.rs](session.rs)、[manager.rs](manager.rs) |
 
 ## 状态与初态
 
-数学状态由一个共享池和每个调用方的 `Session` 组成。对每个请求固定每组的
-策略和位置到完整前缀键的函数。证明用序列下标选中请求，运行时无需增加
-请求注册表。一个会话包含以下信息。
+数学状态由一个共享池和每个调用方的 `Session` 组成。组合证明用 `ctx[i]` 表示
+第 i 个会话的配置。Rust 实现将所有 `ctx[i].policies` 固定为管理器的同一组策略，
+位置到完整前缀键的函数 `ctx[i].keys` 则由各请求决定。证明用序列下标选中请求，
+运行时无需增加请求注册表。每个 `RequestCache` 对应一个会话，包含以下信息。
 
 - `req` 保存每组长度和从位置 `(g,i)` 到物理块的偏映射。
 - `cursor[g]` 是下一次计算的起点，以 token 为单位。

@@ -68,7 +68,7 @@ pub type Permits = references::permits_multiset;
 // Verify the public contracts together, including an offload outliving its request.
 #[verus_spec(requires crate::key_model())]
 fn offload_round_trip(key: crate::CacheKey) {
-    let mut manager = crate::KVCacheManager::new(1);
+    let mut manager = crate::KVCacheManager::new(1, vec![]);
     proof_decl! {
         let tracked request;
         let tracked transfer;

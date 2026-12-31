@@ -11,17 +11,17 @@ use crate::{
 
 verus! {
 
-impl RequestKVState {
-    fn check_history(&self, p: Position)
+impl RequestCache {
+    fn check_history(&self, m: &KVCacheManager, p: Position)
         requires
-            self.session().valid(self.config()), self.session().pending.is_none(),
+            self.valid(m), self.session().pending.is_none(),
             self.session().full(self.config(), pos(p)),
             self.session().req.inside(pos(p)),
     {
         assert!(!self.is_pending());
         let (g, i) = p;
         assert(self.config().policies[g as int].valid(crate::adt::lifetime::next(0)));
-        assert!(i < self.lengths[g] && i < self.cursor[g] / self.policies[g].width);
+        assert!(i < self.lengths[g] && i < self.cursor[g] / m.policies()[g].width);
     }
 
     pub open spec fn accepts(&self, m: &KVCacheManager, op: Op) -> bool {
@@ -31,10 +31,10 @@ impl RequestKVState {
 
     pub open spec fn effect(
         &self, m: &KVCacheManager, op: Op, reply: Reply,
-        t: &KVCacheManager, u: &RequestKVState,
+        t: &KVCacheManager, u: &RequestCache,
     ) -> bool {
         &&& u.config() == self.config()
-        &&& t.instance_id() == m.instance_id()
+        &&& t.same_manager(m)
         &&& u.valid(t)
         &&& self.session().step(self.config(), m.state(), Command::Cache(op),
             Outcome::Returned(reply), t.state(), u.session())
@@ -48,7 +48,7 @@ impl KVCacheManager {
         ensures
             self.state().step(Batch::empty(), Call::Lookup(key(k.deep_view())),
                 Reply::Lookup(hit(r)), self.state()),
-            forall|q: RequestKVState|
+            forall|q: RequestCache|
                 #[trigger] q.accepts(self, Op::Lookup(key(k.deep_view()))) ==>
                 q.effect(self, Op::Lookup(key(k.deep_view())),
                     Reply::Lookup(hit(r)), self, &q),
@@ -70,7 +70,7 @@ impl KVCacheManager {
         found
     }
 
-    pub fn evict_prefix(&mut self, q: &RequestKVState, x: BlockId)
+    pub fn evict_prefix(&mut self, q: &RequestCache, x: BlockId)
         requires q.accepts(old(self), Op::Evict(x.0 as nat)),
         ensures q.effect(old(self), Op::Evict(x.0 as nat), Reply::Done, final(self), q),
     {
@@ -100,8 +100,8 @@ impl KVCacheManager {
             key(k.deep_view()) == (q.config().keys)(pos(p)),
         ensures q.effect(old(self), Op::Publish(pos(p)), Reply::Done, final(self), q),
     )]
-    pub fn publish_prefix(&mut self, q: &RequestKVState, p: Position, k: CacheKey) {
-        q.check_history(p);
+    pub fn publish_prefix(&mut self, q: &RequestCache, p: Position, k: CacheKey) {
+        q.check_history(self, p);
         let (x, initialized) = q.slots.get(p).unwrap();
         assert!(initialized);
         proof! {
@@ -123,8 +123,8 @@ impl KVCacheManager {
         ensures old(q).effect(old(self), Op::Reuse(pos(p), x.0 as nat),
             Reply::Done, final(self), final(q)),
     )]
-    pub fn reuse(&mut self, q: &mut RequestKVState, p: Position, k: &CacheKey, x: BlockId) {
-        q.check_history(p);
+    pub fn reuse(&mut self, q: &mut RequestCache, p: Position, k: &CacheKey, x: BlockId) {
+        q.check_history(self, p);
         assert!(q.block(p).is_none());
         proof! { self.replica(k.deep_view(), x.0 as nat); }
         assert!(self.prefix().contains(k, x));

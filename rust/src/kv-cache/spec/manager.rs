@@ -9,7 +9,7 @@ use vstd::prelude::*;
 use super::composition::Op;
 use super::planning::{self, Work};
 use super::policy::Role;
-use super::request::{Pos, RequestKVState};
+use super::request::{Pos, RequestLayout};
 use super::session::{Command, Config, Outcome, Session};
 use super::sharing::{self, World, sum};
 use super::{Batch, Block, Call, Key, Reply, State, properties};
@@ -95,7 +95,7 @@ impl KVCacheManager {
         ensures self.sessions[j].req.held().subset_of(self.others(i, outside)),
     {
         let qs = self.world().requests;
-        let empty = RequestKVState::empty(0);
+        let empty = RequestLayout::empty(0);
         empty.empty_held();
         sharing::replace(qs, i, empty);
         sharing::replace(qs.update(i, empty), j, self.sessions[j].req);

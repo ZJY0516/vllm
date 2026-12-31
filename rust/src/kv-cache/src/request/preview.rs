@@ -121,7 +121,7 @@ impl Preview {
     }
 }
 
-impl RequestKVState {
+impl RequestCache {
     pub(super) open spec fn backing(&self, m: &KVCacheManager) -> Backing {
         self.session().backing(m.state())
     }

@@ -4,12 +4,12 @@
 物理池的抽象行为与完备性证明见[资源 ADT](ADT.md)。
 
 `vllm-kv-cache` 管理单线程调度下的完整块元数据。每个 `KVCacheManager`
-管理一个物理池和一份前缀索引。调度器持有请求状态和异步任务的引用。
+管理一组固定策略、一个物理池和一份前缀索引。调度器持有请求状态和异步任务的引用。
 
 | 模块 | 管理的关系 |
 | --- | --- |
 | `KVCacheManager` | 协调调度准入、引用计数、前缀复用和驱逐 |
-| `RequestKVState` | 每组逻辑位置、进度、就绪标记和待提交工作 |
+| `RequestCache` | 每组逻辑位置、进度、就绪标记和待提交工作 |
 | `CachePolicy` | 每组读写需求及过期边界 |
 | `BlockPool` | 物理编号 → `Block` 及其引用计数 |
 | `PrefixCache` | 前缀缓存键 → 持有该内容的物理编号集合 |
@@ -165,10 +165,13 @@ impl PrefixCache {
 
 ### 请求接口
 
-调度器保存每个请求的 [RequestKVState](../src/request.rs)，让同一物理池上的
+创建管理器时按组号传入策略，统一检查块宽和注意力参数。同一管理器下的
+所有请求共享这份配置。不同管理器可以选择不同的组数、注意力模式和块宽。
+
+调度器保存每个请求的 [RequestCache](../src/request.rs)，让同一物理池上的
 请求交错执行。管理器只借用本次操作的请求。每个请求的
 [稀疏映射](../src/slots.rs) 在每个已绑定位置保存编号和初始化标记。
-所有组共享一次准备结果，每组有独立的策略、逻辑长度和 token 进度。
+各组的逻辑长度和 token 进度按请求独立维护，所有组共享一次准备结果。
 
 ```rust
 pub type Position = (usize, usize);
@@ -177,25 +180,27 @@ pub struct CachePolicy { pub pattern: Pattern, pub width: usize }
 pub struct Step { pub end: usize, pub limit: usize, pub checkpoints: Vec<usize> }
 pub struct Grant { pub positions: Vec<Position>, pub blocks: Vec<BlockId> }
 
-impl RequestKVState {
+impl RequestCache {
     pub fn cursor(&self) -> &[usize];
     pub fn block(&self, p: Position) -> Option<BlockId>;
     pub fn is_pending(&self) -> bool;
 }
 
 impl KVCacheManager {
-    pub fn open(&self, policies: Vec<CachePolicy>, prefix: Vec<usize>) -> RequestKVState;
-    pub fn prepare(&mut self, q: &mut RequestKVState, steps: Vec<Step>) -> Option<Grant>;
-    pub fn commit(&self, q: &mut RequestKVState);
-    pub fn abort(&self, q: &mut RequestKVState);
-    pub fn clear(&mut self, q: &mut RequestKVState);
-    pub fn reuse(&mut self, q: &mut RequestKVState, p: Position, k: &CacheKey, x: BlockId);
-    pub fn publish_prefix(&mut self, q: &RequestKVState, p: Position, k: CacheKey);
-    pub fn evict_prefix(&mut self, q: &RequestKVState, x: BlockId);
+    pub fn new(num_blocks: usize, policies: Vec<CachePolicy>) -> Self;
+    pub fn open(&self, prefix: Vec<usize>) -> RequestCache;
+    pub fn prepare(&mut self, q: &mut RequestCache, steps: Vec<Step>) -> Option<Grant>;
+    pub fn commit(&self, q: &mut RequestCache);
+    pub fn abort(&self, q: &mut RequestCache);
+    pub fn clear(&mut self, q: &mut RequestCache);
+    pub fn reuse(&mut self, q: &mut RequestCache, p: Position, k: &CacheKey, x: BlockId);
+    pub fn publish_prefix(&mut self, q: &RequestCache, p: Position, k: CacheKey);
+    pub fn evict_prefix(&mut self, q: &RequestCache, x: BlockId);
 }
 ```
 
-- `prefix[g]` 以完整块计数。恢复位置初始为空。用 `manager.lookup(&key)` 查询，
+- `open` 为每组接收一个完整前缀块数。初始进度为 `prefix[g] * policies[g].width`。
+  请求只能交回创建它的管理器。恢复位置初始为空。用 `manager.lookup(&key)` 查询，
   命中后调用 `manager.reuse(&mut q, p, &key, id)` 复查键与编号的关联并取得引用。
   查询只读物理索引，无需传入请求。
 - 每个 `Step` 从该组当前进度开始，`end` 和 `limit` 都是绝对 token
@@ -213,7 +218,6 @@ impl KVCacheManager {
 
 ```rust
 impl KVCacheManager {
-    pub fn new(num_blocks: usize) -> Self;
     pub fn block(&self, id: BlockId) -> Option<&Block>;
     pub fn num_free(&self) -> usize;
     pub fn num_evictable(&self) -> usize;
@@ -302,7 +306,7 @@ Manager 调用分别生效，后续分配失败不会撤销先前成功的 `touc
 
 ```rust
 fn offload(key: CacheKey) {
-    let mut manager = KVCacheManager::new(1);
+    let mut manager = KVCacheManager::new(1, vec![]);
     let request = manager.allocate(1).unwrap();
     let id = request[0];
     manager.publish(key.clone(), id);
@@ -334,6 +338,11 @@ fn offload(key: CacheKey) {
 给出抽象函数。物理块号映射为自然数，`ref_cnt` 映射为多重集中的出现次数，
 反向索引的所有别名构成缓存关系。键按组号和字节串单射编码。
 这个编码只存在于证明中。它保留给定键的相等性，实际内容到摘要的映射仍由调用方保证。
+
+`RequestCache` 对应组合规格的 `Session`，其中 `RequestLayout` 只描述逻辑长度和绑定。
+验证时，`Ghost<Config>` 将管理器的组策略和请求的前缀键函数组合起来。
+`valid` 要求其中的策略等于管理器的策略，`same_manager` 保证操作前后池身份和策略不变。
+普通 Rust 构建会擦除该证明字段，每个请求无需复制策略。
 
 `represents` 要求物理池一致、每个请求的凭证对应其绑定、所有请求与外部引用
 共同满足全局不变量。证明中的请求序列记录调用方持有的对象。运行时没有请求注册表。

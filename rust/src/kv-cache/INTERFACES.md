@@ -4,7 +4,7 @@
 
 | 接口 | 职责 |
 | --- | --- |
-| [CachePolicy 和 RequestKVState](spec/DESIGN.md#请求接口) | 逻辑需求、绑定、准备与提交 |
+| [CachePolicy 和 RequestCache](spec/DESIGN.md#请求接口) | 逻辑需求、绑定、准备与提交 |
 | [Block](spec/DESIGN.md#1-block) | 物理编号和引用计数 |
 | [BlockPool](spec/DESIGN.md#3-blockpool) | 物理块分配、引用计数和空闲栈 |
 | [PrefixCache](spec/DESIGN.md#4-prefixcache) | 前缀查询、发布和驱逐候选 |

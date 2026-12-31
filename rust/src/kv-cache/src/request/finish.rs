@@ -13,7 +13,7 @@ verus! {
 
 impl KVCacheManager {
     /// Call only once the device has stopped writing and prior history is intact.
-    pub fn abort(&self, q: &mut RequestKVState)
+    pub fn abort(&self, q: &mut RequestCache)
         requires old(q).valid(self), old(q).session().pending.is_some(),
         ensures
             final(q).valid(self), final(q).config() == old(q).config(),
@@ -26,7 +26,7 @@ impl KVCacheManager {
 
     /// Confirm every write in the pending step, leaving reservations uninitialized.
     #[verifier::loop_isolation(false)]
-    pub fn commit(&self, q: &mut RequestKVState)
+    pub fn commit(&self, q: &mut RequestCache)
         requires old(q).valid(self), old(q).session().pending.is_some(),
         ensures
             final(q).valid(self), final(q).config() == old(q).config(),
@@ -53,7 +53,7 @@ impl KVCacheManager {
         {
             let ghost a = w[g as int];
             assert(a.valid());
-            let policy = q.policies[g];
+            let policy = self.policies()[g];
             let start = q.cursor[g];
             let step = &steps[g];
             let mut i = start / policy.width;
@@ -101,7 +101,7 @@ impl KVCacheManager {
 
     /// Return every binding, including reservations retained after abort.
     #[verifier::loop_isolation(false)]
-    pub fn clear(&mut self, q: &mut RequestKVState)
+    pub fn clear(&mut self, q: &mut RequestCache)
         requires old(q).accepts(old(self), Op::Clear),
         ensures
             final(q).valid(final(self)),
@@ -125,7 +125,8 @@ impl KVCacheManager {
                 g <= q.lengths.len(), q.lengths.len() == s.req.lengths.len(),
                 q.cursor.len() == q.lengths.len(),
                 forall|k: int| 0 <= k < g ==>
-                    #[trigger] q.lengths@[k] == 0 && q.cursor@[k] == 0,
+                    #[trigger] q.lengths@[k] == 0,
+                forall|k: int| 0 <= k < g ==> #[trigger] q.cursor@[k] == 0,
             decreases q.lengths.len() - g,
         {
             q.lengths.set(g, 0);
@@ -133,7 +134,7 @@ impl KVCacheManager {
             g += 1;
         }
         proof {
-            assert(q.session().req.lengths =~= Layout::empty(g as nat).lengths);
+            assert(q.session().req.lengths =~= RequestLayout::empty(g as nat).lengths);
             assert(q.session().cursor =~= q.session().req.lengths);
             q.session().req.empty_held();
             assert(t.pool.refs =~= s.pool.refs.sub(s.req.held()));

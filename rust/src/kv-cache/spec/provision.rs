@@ -8,14 +8,14 @@ use vstd::prelude::*;
 
 use super::composition::{self, Keys, Op};
 use super::policy::{CachePolicy, Requirements, Role, Step};
-use super::request::{Pos, RequestKVState};
+use super::request::{Pos, RequestLayout};
 use super::{Batch, Block, Key, Reply, State};
 
 verus! {
 
 pub ghost struct Backing {
     pub pool: State,
-    pub req: RequestKVState,
+    pub req: RequestLayout,
     pub initialized: Set<Pos>,
 }
 
@@ -94,7 +94,7 @@ impl Backing {
 
     pub proof fn allocation_iff(
         self, other: Batch, keys: Keys, ps: Seq<Pos>, ids: Seq<Block>,
-        t: State, u: RequestKVState, g: nat, r: Requirements,
+        t: State, u: RequestLayout, g: nat, r: Requirements,
     )
         requires
             self.valid(other),

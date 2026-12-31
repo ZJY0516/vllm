@@ -9,7 +9,7 @@ use super::composition::{self, Keys, Op};
 use super::planning::{self, Work};
 use super::policy::{Role, extent_iff};
 use super::provision::Backing;
-use super::request::{Pos, RequestKVState};
+use super::request::{Pos, RequestLayout};
 use super::{Batch, Block, Reply};
 
 verus! {
@@ -36,7 +36,7 @@ impl Backing {
                 old[g]
             }
         });
-        Backing { req: RequestKVState { lengths, ..self.req }, ..self }
+        Backing { req: RequestLayout { lengths, ..self.req }, ..self }
     }
 
     pub open spec fn grown(self, w: Work) -> Self {

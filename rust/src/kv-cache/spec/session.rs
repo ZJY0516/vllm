@@ -11,7 +11,7 @@ use super::lifetime::next;
 use super::planning::{self, Work};
 use super::policy::{CachePolicy, Role};
 use super::provision::Backing;
-use super::request::{Pos, RequestKVState};
+use super::request::{Pos, RequestLayout};
 use super::{Batch, Block, Key, Reply, State, properties};
 
 verus! {
@@ -22,7 +22,7 @@ pub ghost struct Config {
 }
 
 pub ghost struct Session {
-    pub req: RequestKVState,
+    pub req: RequestLayout,
     pub initialized: Set<Pos>,
     pub cursor: Seq<nat>,
     pub pending: Option<Work>,
@@ -51,7 +51,7 @@ impl Session {
     // A prefix gives the desired restart point in whole blocks, not data.
     pub open spec fn open_at(c: Config, prefix: Seq<nat>) -> Self {
         Session {
-            req: RequestKVState { lengths: prefix, slots: Map::empty() },
+            req: RequestLayout { lengths: prefix, slots: Map::empty() },
             initialized: Set::empty(),
             cursor: Seq::new(prefix.len(), |g: int| prefix[g] * c.policies[g].width),
             pending: None,
@@ -142,7 +142,7 @@ impl Session {
         }
     }
 
-    pub open spec fn cache_update(self, op: Op, req: RequestKVState) -> Self {
+    pub open spec fn cache_update(self, op: Op, req: RequestLayout) -> Self {
         match op {
             Op::Clear => Session {
                 req, initialized: Set::empty(), pending: None,
@@ -365,7 +365,7 @@ impl Session {
                 Command::Cache(op) => {
                     assert(self.req.held().subset_of(s.refs));
                     composition::total(s, self.req, c.keys, op);
-                    let (r, t, q) = choose|r: Reply, t: State, q: RequestKVState|
+                    let (r, t, q) = choose|r: Reply, t: State, q: RequestLayout|
                         #[trigger] op.step(s, self.req, c.keys, r, t, q);
                     let u = self.cache_update(op, q);
                     assert(self.step(c, s, cmd, Outcome::Returned(r), t, u));

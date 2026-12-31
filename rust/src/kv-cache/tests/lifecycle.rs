@@ -86,7 +86,7 @@ fn prefix_index_keeps_groups_replicas_and_aliases_distinct() {
 
 #[test]
 fn allocate_uses_free_blocks_before_evicting_exactly_the_shortfall() {
-    let mut manager = KVCacheManager::new(4);
+    let mut manager = KVCacheManager::new(4, vec![]);
     let ids = manager.allocate(4).unwrap();
     let [a, b, c, d] = ids[..] else {
         unreachable!()
@@ -113,7 +113,7 @@ fn allocate_uses_free_blocks_before_evicting_exactly_the_shortfall() {
 
 #[test]
 fn lookup_is_a_probe_but_a_new_last_release_refreshes_eviction_order() {
-    let mut manager = KVCacheManager::new(2);
+    let mut manager = KVCacheManager::new(2, vec![]);
     let ids = manager.allocate(2).unwrap();
     let (a, b) = (ids[0], ids[1]);
     manager.publish(key(0, 1), a);
@@ -131,7 +131,7 @@ fn lookup_is_a_probe_but_a_new_last_release_refreshes_eviction_order() {
 
 #[test]
 fn failed_allocation_keeps_cached_replicas_and_their_order() {
-    let mut manager = KVCacheManager::new(3);
+    let mut manager = KVCacheManager::new(3, vec![]);
     let ids = manager.allocate(3).unwrap();
     let (a, b) = (ids[0], ids[1]);
     manager.publish(key(0, 1), a);
@@ -150,7 +150,7 @@ fn failed_allocation_keeps_cached_replicas_and_their_order() {
 
 #[test]
 fn explicit_eviction_recycles_only_idle_blocks_once() {
-    let mut manager = KVCacheManager::new(2);
+    let mut manager = KVCacheManager::new(2, vec![]);
     let ids = manager.allocate(2).unwrap();
     let (a, b) = (ids[0], ids[1]);
     manager.publish(key(0, 1), a);
@@ -168,7 +168,7 @@ fn explicit_eviction_recycles_only_idle_blocks_once() {
 
 #[test]
 fn in_flight_offload_protects_a_prefix_after_window_removal() {
-    let mut manager = KVCacheManager::new(1);
+    let mut manager = KVCacheManager::new(1, vec![]);
     let ids = manager.allocate(1).unwrap();
     let id = ids[0];
     manager.publish(key(0, 1), id);
@@ -191,7 +191,7 @@ fn in_flight_offload_protects_a_prefix_after_window_removal() {
 
 #[test]
 fn removing_and_releasing_middle_candidates_preserves_other_replicas() {
-    let mut manager = KVCacheManager::new(4);
+    let mut manager = KVCacheManager::new(4, vec![]);
     let ids = manager.allocate(4).unwrap();
     let [a, b, c, d] = ids[..] else {
         unreachable!()
@@ -221,7 +221,7 @@ fn removing_and_releasing_middle_candidates_preserves_other_replicas() {
 
 #[test]
 fn empty_batches_leave_the_manager_unchanged() {
-    let mut manager = KVCacheManager::new(0);
+    let mut manager = KVCacheManager::new(0, vec![]);
     assert_eq!(manager.allocate(0), Some(vec![]));
     manager.touch(&[]);
     manager.free(&[]);
@@ -231,7 +231,7 @@ fn empty_batches_leave_the_manager_unchanged() {
 
 #[test]
 fn shared_batches_can_be_split_and_returned_in_any_order() {
-    let mut manager = KVCacheManager::new(2);
+    let mut manager = KVCacheManager::new(2, vec![]);
     let ids = manager.allocate(2).unwrap();
     let (a, b) = (ids[0], ids[1]);
     manager.publish(key(0, 1), a);
@@ -256,7 +256,7 @@ fn shared_batches_can_be_split_and_returned_in_any_order() {
 
 #[test]
 fn offload_can_pin_an_idle_prefix_without_a_request() {
-    let mut manager = KVCacheManager::new(1);
+    let mut manager = KVCacheManager::new(1, vec![]);
     let ids = manager.allocate(1).unwrap();
     let id = ids[0];
     manager.publish(key(0, 1), id);
@@ -271,7 +271,7 @@ fn offload_can_pin_an_idle_prefix_without_a_request() {
 
 #[test]
 fn sliding_window_releases_only_the_expired_prefix() {
-    let mut manager = KVCacheManager::new(3);
+    let mut manager = KVCacheManager::new(3, vec![]);
     let ids = manager.allocate(3).unwrap();
     manager.free(&ids[..1]);
     assert_eq!(manager.allocate(1).unwrap(), ids[..1]);

@@ -1,4 +1,4 @@
-# RequestKVState 与物理资源的组合
+# RequestLayout 与物理资源的组合
 
 [资源 ADT](ADT.md) 能区分哪些块有引用，却无法区分同一请求的
 `[7, 3]` 和 `[3, 7]`。两者的引用多重集相同，逻辑位置却相反。
@@ -8,7 +8,7 @@
 
 ## 请求状态
 
-[request.rs](request.rs) 用 `Q = (lengths, slots)` 表示一个请求。
+[request.rs](request.rs) 用 `Q = (lengths, slots)` 表示一个请求的块布局。
 `lengths[g]` 是组 `g` 的逻辑长度。有限偏函数 `slots[(g, i)] = b` 表示
 第 `i` 个逻辑位置绑定物理块 `b`。每个绑定都必须在组内且下标小于该组长度。
 

@@ -67,22 +67,24 @@ proof fn next_group(a: Backing, w: Work, ps: Seq<Pos>, g: usize, i: usize)
     }
 }
 
-impl RequestKVState {
+impl RequestCache {
     pub open spec fn can_prepare(&self, m: &KVCacheManager, steps: Seq<Step>) -> bool {
         self.valid(m) && self.session().allowed(self.config(), m.state(),
             Command::Prepare(self.work(steps)))
     }
 
     #[verifier::loop_isolation(false)]
-    pub(super) fn expired(&self, steps: &[Step]) -> (out: Vec<Position>)
-        requires self.storage_ok(), self.session().valid(self.config()),
+    pub(super) fn expired(&self, m: &KVCacheManager, steps: &[Step])
+        -> (out: Vec<Position>)
+        requires self.valid(m),
             self.session().matches_work(self.config(), self.work(steps@)),
         ensures
             positions(out@).no_duplicates(),
             positions(out@).to_set()
                 == self.session().req.releasable(self.work(steps@)),
     {
-        assert!(steps.len() == self.policies.len());
+        let policies = m.policies();
+        assert!(steps.len() == policies.len());
         let ghost w = self.work(steps@);
         let mut g = 0;
         let mut reclaim = false;
@@ -94,8 +96,8 @@ impl RequestKVState {
             decreases steps.len() - g,
         {
             assert(w[g as int].valid());
-            self.policies[g].check_step(self.cursor[g], &steps[g]);
-            if self.policies[g].first_block(self.cursor[g]) > 0 { reclaim = true; }
+            policies[g].check_step(self.cursor[g], &steps[g]);
+            if policies[g].first_block(self.cursor[g]) > 0 { reclaim = true; }
             g += 1;
         }
         if !reclaim {
@@ -141,7 +143,7 @@ impl RequestKVState {
                 all.lemma_take_succ_push(j as int);
                 prefix.lemma_push_to_set_commute(p);
             }
-            if i < self.policies[g].first_block(self.cursor[g]) {
+            if i < policies[g].first_block(self.cursor[g]) {
                 assert(release.contains(p));
                 out.push((g, i));
                 assert(positions(out@) =~= selected.push(p));
@@ -192,7 +194,7 @@ impl RequestKVState {
                 out.len() <= a.available,
             decreases steps.len() - g,
         {
-            let policy = self.policies[g];
+            let policy = m.policies()[g];
             let start = self.cursor[g];
             let step = &steps[g];
             let ghost group = w[g as int];

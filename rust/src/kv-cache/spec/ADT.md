@@ -6,7 +6,7 @@
 原子地返回结果并确定后继状态。[adt.rs](adt.rs) 定义允许的行为，
 [properties.rs](properties.rs) 从这份定义推导性质。[axioms.rs](axioms.rs) 则从资源公理和接口契约反推这份定义。
 这些证明均可独立于 Rust 实现验证。
-请求的有序位置、共享和引用守恒见 [RequestKVState 的组合证明](REQUEST.md)。
+请求的有序位置、共享和引用守恒见 [RequestLayout 的组合证明](REQUEST.md)。
 
 ## 状态和观察
 
