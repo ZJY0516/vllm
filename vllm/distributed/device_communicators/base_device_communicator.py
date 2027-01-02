@@ -256,6 +256,16 @@ class DeviceCommunicatorBase:
         """Whether TP can exchange vocab shards and gather sequential drafts."""
         return False
 
+    @property
+    def registers_graph_buffers(self) -> bool:
+        """Whether disabling expandable segments enables graph buffer registration."""
+        return False
+
+    @contextmanager
+    def graph_capture(self) -> Generator[None]:
+        """Manage this group's collectives while the capture stream is active."""
+        yield
+
     def retire_device_collectives(self) -> "DeviceCommunicatorBase":
         """Retire stale device collectives after fault-tolerant scale-down."""
         return FTOnlyCommunicator(self)

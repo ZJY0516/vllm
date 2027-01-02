@@ -696,47 +696,16 @@ class GroupCoordinator:
         else:
             stream = graph_capture_context.stream
 
-        # only cuda/rocm uses this function,
-        # so we don't abstract it into the base class
-        maybe_ca_context = nullcontext()
-        maybe_fi_pcie_ipc_context: AbstractContextManager[Any] = nullcontext()
-        maybe_aiter_ar_context = nullcontext()
-        from vllm.distributed.device_communicators.cuda_communicator import (
-            CudaCommunicator,
-        )
-        from vllm.distributed.device_communicators.xpu_communicator import (
-            XpuCommunicator,
-        )
-
-        if self.device_communicator is not None:
-            assert isinstance(
-                self.device_communicator,
-                (CudaCommunicator, XpuCommunicator),
-            )
-            ca_comm = self.device_communicator.ca_comm
-            if ca_comm is not None:
-                maybe_ca_context = ca_comm.capture()
-            if isinstance(self.device_communicator, CudaCommunicator):
-                fi_pcie_ipc_ar_comm = self.device_communicator.fi_pcie_ipc_ar_comm
-                if fi_pcie_ipc_ar_comm is not None:
-                    maybe_fi_pcie_ipc_context = fi_pcie_ipc_ar_comm.capture()
-
-            # Capture each group's own comm. A global lookup would double-capture
-            aiter_ar_comm = getattr(self.device_communicator, "aiter_ar_comm", None)
-            if aiter_ar_comm is not None:
-                maybe_aiter_ar_context = aiter_ar_comm.capture()
-
         # ensure all initialization operations complete before attempting to
         # capture the graph on another stream
         curr_stream = torch.cuda.current_stream()
         if curr_stream != stream:
             stream.wait_stream(curr_stream)
 
+        comm = self.device_communicator
         with (
             torch.cuda.stream(stream),
-            maybe_ca_context,
-            maybe_fi_pcie_ipc_context,
-            maybe_aiter_ar_context,
+            comm.graph_capture() if comm is not None else nullcontext(),
         ):
             yield graph_capture_context
 
@@ -1841,39 +1810,27 @@ def get_pcp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordin
     return group
 
 
-def _aiter_registers_graph_buffers(group: GroupCoordinator) -> bool:
-    comm = getattr(group.device_communicator, "aiter_ar_comm", None)
+def _registers_graph_buffers(group: GroupCoordinator) -> bool:
+    comm = group.device_communicator
     return comm is not None and comm.registers_graph_buffers
 
 
 @contextmanager
 def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None):
-    """`graph_capture` is a context manager which should surround the code that
-    is capturing the CUDA graph. Its main purpose is to ensure that some
-    operations will be run after the graph is captured, before the graph
-    is replayed. It returns a `GraphCaptureContext` object which contains the
-    necessary data for the graph capture. Currently, it only contains the
-    stream that the graph capture is running on. This stream is set to the
-    current CUDA stream when the context manager is entered and reset to the
-    default stream when the context manager is exited. This is to ensure that
-    the graph capture is running on a separate stream from the default stream,
-    in order to explicitly distinguish the kernels to capture
-    from other kernels possibly launched on background in the default stream.
-    A given `stream` is reused instead, so graphs captured on it share the
-    caching allocator's free blocks of the graph pool.
+    """Run TP, PP and DP collective capture on a shared CUDA stream.
+
+    The stream is current while communicators prepare for capture and finalize
+    their buffers. On exit, the caller's previous stream is restored.
+    Pass an existing stream to reuse free blocks in the graph pool across
+    captures.
     """
     from vllm.device_allocator.alloc_conf import non_expandable_allocations
-    from vllm.platforms import current_platform
 
     tp, pp, dp = get_tp_group(), get_pp_group(), get_dp_group()
     context = GraphCaptureContext(stream or torch.cuda.Stream(device=device))
-    # Let AITER all-reduce register captured buffers instead of copying them.
-    # Not with DP AITER collectives: they reduce workspaces allocated earlier.
-    non_expandable = (
-        current_platform.is_rocm()
-        and _aiter_registers_graph_buffers(tp)
-        and not _aiter_registers_graph_buffers(dp)
-    )
+    # TP can register captured buffers directly unless DP also registers
+    # workspaces allocated before capture.
+    non_expandable = _registers_graph_buffers(tp) and not _registers_graph_buffers(dp)
     with (
         non_expandable_allocations() if non_expandable else nullcontext(),
         tp.graph_capture(context),

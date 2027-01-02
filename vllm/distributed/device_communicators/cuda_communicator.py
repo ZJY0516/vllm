@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 import torch
 from torch.distributed import ProcessGroup
@@ -421,6 +421,21 @@ class CudaCommunicator(DeviceCommunicatorBase):
     @property
     def supports_sharded_sequential_sampling(self) -> bool:
         return self.pynccl_comm is not None and not self.pynccl_comm.disabled
+
+    @property
+    def registers_graph_buffers(self) -> bool:
+        return (
+            self.aiter_ar_comm is not None
+            and self.aiter_ar_comm.registers_graph_buffers
+        )
+
+    @contextmanager
+    def graph_capture(self) -> Generator[None]:
+        with ExitStack() as stack:
+            for comm in (self.ca_comm, self.fi_pcie_ipc_ar_comm, self.aiter_ar_comm):
+                if comm is not None:
+                    stack.enter_context(comm.capture())
+            yield
 
     def all_reduce(self, input_):
         fi_ar_comm = self.fi_ar_comm
