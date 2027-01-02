@@ -201,7 +201,7 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
         block_tables: BlockTables,
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
-        stream: torch.cuda.Stream | None = None,
+        stream: torch.Stream | None = None,
     ) -> None:
         # Record the metadata build of every decode step the FULL decode graphs
         # serve, on dummy batches of that step's shape.

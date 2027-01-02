@@ -302,7 +302,7 @@ class CudaGraphManager:
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
         # The stream of the last capture; graphs replayed inside these ones (in
         # their eager breaks) can capture on it to share the pool's free blocks.
-        self.capture_stream: torch.cuda.Stream | None = None
+        self.capture_stream: torch.Stream | None = None
 
         self._graphs_captured = False
 
@@ -507,7 +507,7 @@ class CudaGraphManager:
         self,
         create_forward_fn: CreateForwardFn,
         progress_bar_desc: str = "Capturing CUDA graphs",
-        stream: torch.cuda.Stream | None = None,
+        stream: torch.Stream | None = None,
         *,
         capture_descs: Mapping[CUDAGraphMode, Sequence[BatchExecutionDescriptor]]
         | None = None,

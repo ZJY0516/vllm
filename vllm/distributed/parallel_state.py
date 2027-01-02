@@ -70,7 +70,7 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class GraphCaptureContext:
-    stream: torch.cuda.Stream
+    stream: torch.Stream
 
 
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
@@ -688,26 +688,13 @@ class GroupCoordinator:
         world_size = self.world_size
         return self.ranks[(rank_in_group - 1) % world_size]
 
-    @contextmanager
-    def graph_capture(self, graph_capture_context: GraphCaptureContext | None = None):
-        if graph_capture_context is None:
-            stream = torch.cuda.Stream()
-            graph_capture_context = GraphCaptureContext(stream)
-        else:
-            stream = graph_capture_context.stream
+    def graph_capture(self) -> AbstractContextManager[None]:
+        """Capture this group's collectives on the current stream.
 
-        # ensure all initialization operations complete before attempting to
-        # capture the graph on another stream
-        curr_stream = torch.cuda.current_stream()
-        if curr_stream != stream:
-            stream.wait_stream(curr_stream)
-
+        Standalone CUDA graph callers must enter a non-default stream first.
+        """
         comm = self.device_communicator
-        with (
-            torch.cuda.stream(stream),
-            comm.graph_capture() if comm is not None else nullcontext(),
-        ):
-            yield graph_capture_context
+        return comm.graph_capture() if comm is not None else nullcontext()
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """User-facing all-reduce function before we actually call the
@@ -1816,8 +1803,8 @@ def _registers_graph_buffers(group: GroupCoordinator) -> bool:
 
 
 @contextmanager
-def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None):
-    """Run TP, PP and DP collective capture on a shared CUDA stream.
+def graph_capture(device: torch.device, stream: torch.Stream | None = None):
+    """Run TP, PP and DP collective capture on a shared stream.
 
     The stream is current while communicators prepare for capture and finalize
     their buffers. On exit, the caller's previous stream is restored.
@@ -1825,19 +1812,32 @@ def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None)
     captures.
     """
     from vllm.device_allocator.alloc_conf import non_expandable_allocations
+    from vllm.platforms import current_platform
 
     tp, pp, dp = get_tp_group(), get_pp_group(), get_dp_group()
-    context = GraphCaptureContext(stream or torch.cuda.Stream(device=device))
+    if stream is None:
+        stream = torch.Stream(device=device)
+    # Order capture after initialization on the target device.
+    caller = torch.accelerator.current_stream(device)
+    if stream != caller:
+        stream.wait_stream(caller)
+
     # TP can register captured buffers directly unless DP also registers
     # workspaces allocated before capture.
     non_expandable = _registers_graph_buffers(tp) and not _registers_graph_buffers(dp)
     with (
         non_expandable_allocations() if non_expandable else nullcontext(),
-        tp.graph_capture(context),
-        pp.graph_capture(context),
-        dp.graph_capture(context),
+        # Each caller needs its own restore context if the stream is shared.
+        current_platform.stream(stream),
+        tp.graph_capture(),
+        pp.graph_capture(),
+        dp.graph_capture(),
     ):
-        yield context
+        yield GraphCaptureContext(stream)
+
+    # Replay on the caller's stream must see the finalized collective buffers.
+    if stream != caller:
+        caller.wait_stream(stream)
 
 
 logger = init_logger(__name__)

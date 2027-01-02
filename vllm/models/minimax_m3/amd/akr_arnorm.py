@@ -87,9 +87,9 @@ def init(model: torch.nn.Module) -> None:
     original = tp.graph_capture
 
     @contextlib.contextmanager
-    def graph_capture(self, graph_capture_context=None):
-        with comms.capture(), original(graph_capture_context) as ctx:
-            yield ctx
+    def graph_capture(self):
+        with comms.capture(), original():
+            yield
 
     bound = types.MethodType(graph_capture, tp)
     tp.graph_capture = bound  # type: ignore[method-assign]

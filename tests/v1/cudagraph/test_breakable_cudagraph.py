@@ -401,10 +401,12 @@ def test_manager_reuses_plan_after_release(dist_init, cuda_capture_stream):
     full = plan.match(3, 3, 1, 0)
     pw = plan.match(1, 3, None, 0)
     assert (full.cg_mode, pw.cg_mode) == (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE)
-    for value in (3, 7):
+    caller = torch.accelerator.current_stream()
+    for value, stream in ((3, None), (7, cuda_capture_stream)):
         assert manager.dispatch(3, 3, 1, 0).cg_mode == CUDAGraphMode.NONE
         assert manager.dispatch(1, 3, None, 0).cg_mode == CUDAGraphMode.NONE
-        manager.capture(lambda _: forward, stream=cuda_capture_stream)
+        manager.capture(lambda _: forward, stream=stream)
+        assert torch.accelerator.current_stream() == caller
         assert manager.dispatch(3, 3, 1, 0) == full
         assert manager.dispatch(1, 3, None, 0) == pw
         calls = model.calls

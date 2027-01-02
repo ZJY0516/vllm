@@ -327,7 +327,7 @@ class ZayaMixedGraphs:
         block_tables: "BlockTables",
         attn_groups: "list[list[AttentionGroup]]",
         kv_cache_config: "KVCacheConfig",
-        stream: torch.cuda.Stream | None,
+        stream: torch.Stream | None,
     ) -> None:
         """Capture a graph per size, as the runner's FULL graphs are captured:
         attention metadata of a dummy step, a warm-up run, then the capture,

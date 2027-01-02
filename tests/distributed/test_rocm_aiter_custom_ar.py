@@ -13,7 +13,6 @@ from vllm.device_allocator import alloc_conf
 from vllm.distributed.communication_op import tensor_model_parallel_all_reduce  # noqa
 from vllm.distributed.device_communicators.cuda_wrapper import find_loaded_library
 from vllm.distributed.parallel_state import (
-    GraphCaptureContext,
     get_dp_group,
     get_tp_group,
     graph_capture,
@@ -194,21 +193,19 @@ def graph_allreduce_expandable_segments(
 
         def capture_allreduce(capture_ctx) -> int:
             shape, dtype = (256, 8192), torch.bfloat16
-            with capture_ctx as graph_capture_context:
+            with capture_ctx:
                 inp = torch.ones(shape, dtype=dtype, device=device)
                 torch.accelerator.synchronize()
                 graph = torch.cuda.CUDAGraph(keep_graph=True)
-                with torch.cuda.graph(graph, stream=graph_capture_context.stream):
+                with torch.cuda.graph(graph, stream=torch.accelerator.current_stream()):
                     out = tensor_model_parallel_all_reduce(inp)
             graph.replay()
             torch.testing.assert_close(out, inp * tp_size)
             return _num_memcpy_nodes(graph)
 
         # Without the guard, AITER stages the VMM-backed input through a copy.
-        unguarded = get_tp_group().graph_capture(
-            GraphCaptureContext(torch.cuda.Stream(device=device))
-        )
-        assert capture_allreduce(unguarded) == 1
+        with torch.Stream(device=device):
+            assert capture_allreduce(get_tp_group().graph_capture()) == 1
         assert capture_allreduce(graph_capture(device=device)) == 0
         assert alloc_conf.expandable_segments_enabled()
 
